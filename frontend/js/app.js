@@ -235,7 +235,7 @@ function measurementReasonText(reason) {
     source_observation_unavailable: "Waiting for the first valid measurement.",
     source_observation_not_fresh: "The latest measurement is out of date. Waiting for a fresh observation.",
     replay_media_timestamp_not_increasing: "Replay timing stopped advancing. Measurements are paused.",
-    live_capture_timestamp_unavailable: "Live video has no usable capture time. Measurements are paused.",
+    live_capture_timestamp_unavailable: "Live video is available, but its source timestamp is unavailable.",
     source_timestamp_unavailable: "The observation time is unavailable. Measurements are paused.",
     source_timestamp_not_increasing: "Video timing stopped advancing. Waiting for a new observation.",
     source_window_interrupted: "Video was interrupted. Collecting a new 60-second measurement.",
@@ -260,7 +260,7 @@ function renderStatusData(data) {
   let badgeText = data.status || "Unknown";
   if (!data.is_replay && (data.status === "live" || data.status === "live_fresh" || data.status === "live_estimated")) {
     statusBadge.classList.add("badge-live");
-    badgeText = "Live";
+    badgeText = data.status === "live_estimated" ? "Live (estimated time)" : "Live";
   } else if (data.status === "stale") {
     statusBadge.classList.add("badge-stale");
     badgeText = "Stale (Inactive)";
@@ -331,7 +331,7 @@ function renderStatusData(data) {
   }
 
   const measTimeEl = document.getElementById("val-updated");
-  measTimeEl.innerText = `Measurement Time: ${formatIso(data.measurement_time)}`;
+  measTimeEl.innerText = `Measurement Time: ${formatIso(data.measurement_time)} (local observation time)`;
   if (data.status === "stale") {
     measTimeEl.classList.add("stale-warning");
   } else {

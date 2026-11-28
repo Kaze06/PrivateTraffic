@@ -19,15 +19,13 @@ On Windows with an NVIDIA GPU, `setup.ps1` first tries the tested CUDA 12.8 PyTo
 
 The setup and start scripts must be run from the repository checkout. They always use `.venv\Scripts\python.exe`, keep model files under `artifacts\runtime\model-cache`, and fail instead of silently using a global Python installation. Do not start a second API or detector worker manually while the formal service is running.
 
-When a source has no authoritative capture timestamp, Detection view can still show display-only RF-DETR boxes, while the system withholds live counts and alerts. Visual inference can be inspected without promoting receipt time to a false measurement time.
+The configured MnDOT live feeds do not provide an authoritative camera capture timestamp. For these live feeds, the detector uses the UTC time when each decoded frame reaches the worker as a local observation time. Detection view, 60-second Count and Flow, and calibrated Traffic level remain available while fresh frames arrive; the interface labels the time as estimated. Alerts use the same live measurement windows. Replay continues to use the recording's configured time.
 
 Stop the formal application with:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools/stop.ps1
 ```
-
-Do not use `tools/demo_server.py` for the formal demonstration. It is a synthetic test harness with a separate database and is documented below only for software regression checks.
 
 ## Run the dashboard manually
 
@@ -54,7 +52,7 @@ python run_detector_worker.py --source clip.mp4 --recording-time "2020-01-01T00:
 
 The worker registers replay metadata with the selected pilot camera before processing, and uploads a copy of a local clip. For a permitted remote HTTP(S) recording, also pass `--replay`. Purging replay files restores the original source URL. Set `API_BASE_URL` if the API is not at http://127.0.0.1:8000.
 
-For live input, use `--timestamp-adapter module:function`. The callable receives `(stream_url, frame_index, media_position_ms)` and returns the authoritative timezone-aware source observation time, or `None` when unavailable. The four configured MnDOT playlists were checked on 2026-11-15 and contain no absolute PDT anchor; their verified live timing remains unavailable. OpenCV receipt time alone does not establish capture time; without that evidence the worker reports unavailable measurements. The worker may show the raw source while correctly withholding trusted live counts until an authoritative timestamp path is configured.
+For a third-party live source, `--timestamp-adapter module:function` can return authoritative timezone-aware source observation time. The four configured MnDOT playlists do not provide an absolute PDT anchor, so the standard live path uses local frame-receipt time and marks measurements as estimated. This time indicates when the application received the frame, not when the camera captured it.
 
 For an allowed **media playlist** whose provider confirms that each segment's PROGRAM-DATE-TIME is the first displayed video's observation time, use:
 
@@ -64,18 +62,6 @@ python run_detector_worker.py --source "https://provider.example/media.m3u8" --h
 
 This opt-in path decodes each exact segment with PyAV and derives frame UTC from its presentation timestamps. It supports unencrypted, independent, video-only MPEG-TS segments, each with an explicit timezone-aware PDT. Master playlists, audio tracks, encryption, byte ranges and initialization segments are unsupported and yield unavailable measurements. The trust flag records the operator's assertion; obtain the source timing evidence before enabling it. See [source timing and probe evidence](docs/SOURCE_TIMING.md).
 
-## Inspect software behavior without a live feed
-
-```powershell
-.venv/Scripts/python tools/demo_server.py
-```
-
-Open http://127.0.0.1:8765/demo for controls and http://127.0.0.1:8765 for the dashboard. This separate local entry point uses `demo-session.db` and a camera named **SYNTHETIC TEST - not live traffic**. Enable a threshold of 25 on the dashboard, send low (20), then high (30). Repeating high should not produce another event; low re-arms it. The controls also inject stale/offline and replay states while preserving stored observation timestamps. Automatic aging is checked separately by the API tests. This is software validation, not a source permission, model-accuracy or live-latency result.
-
-Stop a foreground demo with Ctrl+C. For the background demonstration on Windows, run `powershell -File tools/stop-demo.ps1`; it checks the process on port 8765 before stopping it.
-
-The older `python seed_mock_data.py` command now creates only labelled non-live history in `demo-history.db` by default. It does not relabel real cameras as live or enable rules.
-
 ## Data and acceptance rules
 
 - The RF-DETR worker counts distinct vehicle tracks seen within each 60-second source-time window, not line crossings. The separate [Y4M bridge](python_code/README.md) can generate line-crossing measurements for non-live replay; do not compare the two as though they used the same counting rule.
@@ -83,7 +69,7 @@ The older `python seed_mock_data.py` command now creates only labelled non-live 
 - Use source observation time, not upload or processing time. Missing/old/non-increasing live timestamps cannot become current measurements.
 - Failed inference is invalid data, not zero traffic. Replay has an explicit recording time and cannot generate live alerts.
 - A road remains `unable_to_determine` until calibration evidence and T1/T2 have been recorded. User alert thresholds are separate from road classification.
-- C8351 starts with provisional T1=33 and T2=142 in newly seeded databases. Existing values are unchanged on startup; back up the database before explicitly updating it with `python_code/apply_camera_calibration.py`.
+- C8351 starts with provisional T1=33 and T2=142 in newly initialized databases. Existing values are unchanged on startup; back up the database before explicitly updating it with `python_code/apply_camera_calibration.py`.
 - A first valid alert observation sets the baseline. Only a below-to-at/above crossing creates an event; sustained high is suppressed.
 - Source permission and retention evidence must be supplied before a live pilot. Uploaded permitted replay files are retained separately and can be purged. GPS and identity analysis are excluded.
 - Prior evaluation targets are <=10% normal / <=15% peak count error, live freshness <=60 seconds and visible eligible alert <=30 seconds. Keep prior recording results tied to the tracker and windows that produced them; assess live performance separately.
@@ -98,9 +84,7 @@ See [shared contract](docs/CONTRACT.md) and [task record](docs/TASKS.md). Histor
 
 The default run covers both `tests` and `python_code/tests`, including MP4 transcoding for Y4M replay. Install the root `requirements.txt` first; tests do not require RF-DETR weights.
 
-With Playwright and its Chromium browser installed, run `node tools/check-browser.cjs` while the demo is running. `PLAYWRIGHT_MODULE` can point to an existing Playwright installation.
-
-Behavior checks use isolated SQLite databases. Browser screenshots and test evidence are stored in `artifacts/`; synthetic scenarios are labelled.
+Behavior checks use isolated SQLite databases and do not require a separate demo server.
 
 ## Team
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Source-time vehicle windows. OpenCV alone cannot certify live capture time.
+"""Vehicle windows for live feeds and timestamped replay sources.
 
-For a permitted live feed, --timestamp-adapter module:function supplies an aware
-source datetime for (stream_url, frame_index, media_position_ms), or None when
-unavailable. The adapter must use authoritative per-frame source metadata, never
-wall-clock receipt time. Replay uses recording_time + original media position.
+Live MnDOT HLS feeds do not expose a usable capture timestamp. For live
+monitoring, the worker therefore uses the UTC time at which each frame is
+received by this process as its observation time. Replay continues to use the
+recording time plus the media position.
 """
 import sys
 import os
@@ -28,7 +28,7 @@ from app.health_monitor import MAX_SOURCE_GAP_SECONDS
 logger = logging.getLogger("RFDETR-Worker")
 API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
 FRAME_INTERVAL = 1 / 30
-RECEIPT_TIME_MODE = os.getenv('PRIVATE_TRAFFIC_RECEIPT_TIME_MODE', '0') == '1'
+RECEIPT_TIME_MODE = os.getenv('PRIVATE_TRAFFIC_RECEIPT_TIME_MODE', '1') == '1'
 
 
 def parse_source_time(value):
@@ -100,7 +100,10 @@ class MonotonicPacedReader:
                     elif self.timestamp_adapter:
                         observed = parse_source_time(self.timestamp_adapter(self.stream_url, sequence, position))
                     else:
-                        reason = "live_capture_timestamp_unavailable"
+                        # The provider does not expose capture time. The product
+                        # contract treats a decodable live frame as online and
+                        # measures freshness from local receipt time.
+                        observed = datetime.now(timezone.utc)
                 except Exception:
                     reason = "source_timestamp_unavailable"
                 packet = SourceFrame(frame, observed, sequence, self.is_replay, reason)
@@ -217,8 +220,8 @@ class PyAVLiveReader:
                             if delay > 0:
                                 time.sleep(min(delay, 2.0))
                     self.sequence += 1
-                    packet = SourceFrame(frame.to_ndarray(format="bgr24"), None, self.sequence, False,
-                                         "live_capture_timestamp_unavailable")
+                    packet = SourceFrame(frame.to_ndarray(format="bgr24"), datetime.now(timezone.utc), self.sequence, False,
+                                         "receipt_time_estimate")
                     try:
                         self.frame_queue.put_nowait(packet)
                     except queue.Full:

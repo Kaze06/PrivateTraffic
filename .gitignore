@@ -43,3 +43,5 @@ artifacts/*.pid
 
 artifacts/runtime/
 artifacts/recording-review/
+artifacts/*.png
+artifacts/browser-evidence.json

@@ -1,4 +1,4 @@
-"""P0-4: source-clock failures must not preserve a live counting window."""
+"""Live feeds use local receipt time when the provider has no source clock."""
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -29,7 +29,7 @@ class Session:
 
 
 @pytest.mark.parametrize("bad_time", [datetime(2026, 1, 1), "not-a-timestamp", 123])
-def test_untrusted_time_invalidates_window_and_allows_new_start(monkeypatch, bad_time):
+def test_malformed_explicit_time_invalidates_window_and_allows_new_start(monkeypatch, bad_time):
     cleared = []
     monkeypatch.setattr(worker, "clear_frame", cleared.append)
     monkeypatch.setattr(worker, "write_shm_frame", lambda *args: None)

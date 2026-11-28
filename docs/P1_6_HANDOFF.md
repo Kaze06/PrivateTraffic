@@ -34,7 +34,7 @@ python -B -m pytest -v tests/test_p1_6_handoff.py tests/test_data_alert_integrat
 ## 交接与演示顺序
 
 1. 陈嘉俊检查本分支提交及 `pilot_cameras.json`。用新用例演示测量提交、数据库保存、状态与历史查询。新数据库初始化读取临时阈值；已有数据库按 [更新脚本](../python_code/apply_camera_calibration.py) 的 `--database`、`--pilot-config`、`--camera-code` 参数显式更新。先备份已有数据库。
-2. 宋子安核对回放标志、来源时间、无效状态，以及页面会话告警。上述接口用例可先运行；网页现场演示使用已有 `python tools/demo_server.py`，访问 `http://127.0.0.1:8765/demo`，打开控制台链接的主页并选择 DEMO 摄像头、启用阈值 25。依次发送 low、high、high、low、high，预期两次告警；再发送 replay、stale、offline，不新增实时告警。该工具使用合成输入及独立 `demo-session.db`，不要用它启动正式直播。本轮没有重新执行网页演示。
+2. 宋子安核对回放标志、来源时间、无效状态，以及页面会话告警。正式页面验证使用 `tools/setup.ps1` 和 `tools/start.ps1` 启动真实前后端；独立合成 demo server 已从仓库删除，接口行为由隔离数据库测试覆盖。
 3. 团队在真实录像上复核计数口径与畅通候选标签，再记录实际彩排日期、参与人、页面结果和问题。姚子严负责窗口、计数和时间说明；陈嘉俊确认保存与查询；宋子安确认页面与告警。此处为待执行安排。
 4. 协调人合并候选分支后重新运行双目录完整回归，独立审查合并差异。当前功能分支通过不代表其他分支合并后也通过。
 

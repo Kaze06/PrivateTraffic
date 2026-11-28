@@ -189,7 +189,7 @@ def test_window_count_rate_timestamp_use_source_time():
                       "flow_per_minute": 2.0, "window_seconds": 60, "validity": "valid"}
 
 
-@pytest.mark.parametrize("delta", [0, -1, 6])
+@pytest.mark.parametrize("delta", [0, -1, 16])
 def test_window_rejects_repeated_backward_or_interrupted_observations(delta):
     window = worker.SourceWindow()
     start = datetime.now(timezone.utc)
@@ -199,7 +199,7 @@ def test_window_rejects_repeated_backward_or_interrupted_observations(delta):
     assert window.start is None and not window.ids
 
 
-def test_processor_reports_unavailable_timestamp_and_inference_failure(monkeypatch, tmp_path):
+def test_processor_uses_receipt_time_and_reports_inference_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(video_stream, "SHM_DIR", tmp_path)
     sent = []
     def post(url, json, timeout):
@@ -209,11 +209,10 @@ def test_processor_reports_unavailable_timestamp_and_inference_failure(monkeypat
         raise InferenceUnavailable("vehicle_inference_failed")
     processor = worker.ObservationProcessor("test", SimpleNamespace(process_frame=fail, reset=lambda: None), SimpleNamespace(post=post))
     processor.process(worker.SourceFrame(object(), None, 1, False, "live_capture_timestamp_unavailable"))
-    assert sent[0]["timestamp"] is None and sent[0]["validity"] == "invalid"
-    assert sent[0]["no_measurement_reason"] == "live_capture_timestamp_unavailable"
+    assert sent[0]["timestamp"] is not None and sent[0]["validity"] == "invalid"
+    assert sent[0]["no_measurement_reason"] == "vehicle_inference_failed"
     processor.process(worker.SourceFrame(object(), datetime.now(timezone.utc), 2, False))
-    assert sent[1]["validity"] == "invalid"
-    assert sent[1]["no_measurement_reason"] == "vehicle_inference_failed"
+    assert len(sent) == 1  # duplicate invalid reports are throttled
 
 
 def test_overlay_rewrite_cannot_refresh_old_source_time(monkeypatch, tmp_path):

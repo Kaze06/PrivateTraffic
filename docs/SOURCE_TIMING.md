@@ -1,6 +1,11 @@
 # Source observation time
 
-The worker needs the time associated with the decoded frame. Receipt time, an HTTP Date header, a segment filename and an HLS media sequence are not capture timestamps.
+The worker needs a time associated with the decoded frame. MnDOT live HLS
+playlists do not provide a usable capture timestamp, so the live monitoring
+path uses the UTC receipt time recorded when the worker receives each decoded
+frame. This is a local observation time, not a claim about the camera shutter
+or encoder clock. Replay continues to use its configured recording time plus
+media position.
 
 ## Configured MnDOT sources
 
@@ -12,7 +17,12 @@ This snapshot establishes that these playlist responses do not provide the requi
 
 Chen Jiajun / source owner should supply an allowed source and its timing specification: where the absolute timestamp is carried, which frame it refers to, whether it represents capture or packaging time, and the clock accuracy/known offset. Also supply the access and retention permission reference. A source with PROGRAM-DATE-TIME still needs its timing semantics verified before it is treated as capture time.
 
-The implementation must keep each UTC anchor tied to the exact segment and decoded presentation timestamps. Fetching a recent playlist independently of an OpenCV capture and assigning its latest time to an arbitrary decoded frame is invalid. Missing or discontinuous timing must suppress the current measurement and restart the count window when usable timing returns.
+When authoritative source timing is available, the implementation keeps each
+UTC anchor tied to the exact segment and decoded presentation timestamp.
+Fetching a recent playlist independently of an OpenCV capture and assigning
+its latest time to an arbitrary decoded frame remains invalid. For the current
+live pilot feeds, a successfully decoded frame is considered online and local
+receipt time drives freshness and the 60-second measurement window.
 
 ## Implemented path
 
