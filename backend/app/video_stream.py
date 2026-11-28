@@ -23,6 +23,8 @@ def frame_metadata(camera_id):
             return None
         if not 0 <= time.time() - meta["written_at"] <= 4:
             return None
+        if meta.get('display_only'):
+            return meta
         observed = datetime.fromisoformat(meta["observed_at"])
         if observed.tzinfo is None:
             return None

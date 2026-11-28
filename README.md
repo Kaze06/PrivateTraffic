@@ -4,7 +4,28 @@ PrivateTraffic is Group 13's Software Engineering course project. The first rele
 
 Current milestone: integrated development baseline, including Y4M replay and count-evaluation tools. See [the acceptance record](docs/ACCEPTANCE.md) for prior replay evidence and remaining real-source checks.
 
-## Run the dashboard
+## First run from GitHub
+
+On Windows, the supported path is project-local and keeps Python packages out of the user's global Python installation:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/setup.ps1
+powershell -ExecutionPolicy Bypass -File tools/start.ps1
+```
+
+The setup script creates `.venv` inside the repository, installs the API, video, PyTorch and RF-DETR runtime, and runs a fail-fast dependency check. The first model startup may download RF-DETR Nano weights into the model package cache. The start script then launches both the formal FastAPI service and the detector worker. Open http://127.0.0.1:8000/ and select a Pilot Camera.
+
+When a source has no authoritative capture timestamp, Detection view can still show display-only RF-DETR boxes, while the system withholds live counts and alerts. Visual inference can be inspected without promoting receipt time to a false measurement time.
+
+Stop the formal application with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/stop.ps1
+```
+
+Do not use `tools/demo_server.py` for the formal demonstration. It is a synthetic test harness with a separate database and is documented below only for software regression checks.
+
+## Run the dashboard manually
 
 Use Python 3.10 or newer. From the repository root:
 
@@ -16,7 +37,7 @@ python -m venv .venv
 
 Open http://127.0.0.1:8000. The API serves the dashboard; the detector is a separate process. The database is updated additively on startup. Existing records are not deleted.
 
-The backend can be tested without downloading model weights. RF-DETR is pinned to 1.12.1; inference additionally needs the installed Torch/OpenCV dependencies and model weights. Source access, actual model inference and hardware throughput must be checked on the selected pilot.
+The backend can be tested without downloading model weights, but the formal `Detection view` requires the full runtime installed by `tools/setup.ps1`. RF-DETR is pinned to 1.12.1. Source access, actual model inference and hardware throughput must still be checked on the selected pilot.
 
 ## Run the detector
 
@@ -28,7 +49,7 @@ python run_detector_worker.py --source clip.mp4 --recording-time "2020-01-01T00:
 
 The worker registers replay metadata with the selected pilot camera before processing, and uploads a copy of a local clip. For a permitted remote HTTP(S) recording, also pass `--replay`. Purging replay files restores the original source URL. Set `API_BASE_URL` if the API is not at http://127.0.0.1:8000.
 
-For live input, use `--timestamp-adapter module:function`. The callable receives `(stream_url, frame_index, media_position_ms)` and returns the authoritative timezone-aware source observation time, or `None` when unavailable. The four configured MnDOT playlists were checked on 2026-11-15 and contain no absolute PDT anchor; their verified live timing remains unavailable. OpenCV receipt time alone does not establish capture time; without that evidence the worker reports unavailable measurements. RF-DETR inference and real source throughput remain unverified in the current local acceptance environment.
+For live input, use `--timestamp-adapter module:function`. The callable receives `(stream_url, frame_index, media_position_ms)` and returns the authoritative timezone-aware source observation time, or `None` when unavailable. The four configured MnDOT playlists were checked on 2026-11-15 and contain no absolute PDT anchor; their verified live timing remains unavailable. OpenCV receipt time alone does not establish capture time; without that evidence the worker reports unavailable measurements. The worker may show the raw source while correctly withholding trusted live counts until an authoritative timestamp path is configured.
 
 For an allowed **media playlist** whose provider confirms that each segment's PROGRAM-DATE-TIME is the first displayed video's observation time, use:
 

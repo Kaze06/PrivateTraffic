@@ -225,11 +225,12 @@ def write_shm_frame(camera_id, image, packet):
     tmp.replace(path)
     meta = path.with_suffix(".json")
     tmp = meta.with_suffix(".tmp.json")
-    tmp.write_text(json.dumps({"usable": True, "observed_at": packet.observed_at.isoformat(),
+    tmp.write_text(json.dumps({"usable": True,
+                              "display_only": packet.observed_at is None,
+                              "observed_at": packet.observed_at.isoformat() if packet.observed_at else None,
                               "is_replay": packet.is_replay, "written_at": time.time(),
-                              "sequence": f"{packet.observed_at.isoformat()}:{packet.sequence}"}))
+                              "sequence": f"{packet.observed_at.isoformat() if packet.observed_at else packet.sequence}:{packet.sequence}"}))
     tmp.replace(meta)
-
 
 def get_camera_status(camera_id, session):
     import requests
@@ -321,6 +322,11 @@ class ObservationProcessor:
         self.last_sequence = packet.sequence
         if packet.observed_at is None:
             self.invalid(packet.reason or "source_timestamp_unavailable", packet.is_replay)
+            try:
+                annotated, _, _ = self.detector.process_frame(packet.image)
+                write_shm_frame(self.camera_id, annotated, packet)
+            except Exception:
+                pass
             return
         try:
             observed = parse_source_time(packet.observed_at)
