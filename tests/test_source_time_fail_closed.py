@@ -65,7 +65,7 @@ def test_stale_or_future_live_time_is_invalid_before_inference(monkeypatch, offs
 
 def test_aware_iso_time_is_normalized_before_frame_metadata(monkeypatch):
     observed = []
-    monkeypatch.setattr(worker, "write_shm_frame", lambda camera_id, image, packet: observed.append(packet.observed_at))
+    monkeypatch.setattr(worker, "write_shm_frame", lambda camera_id, image, packet, detections=None: observed.append(packet.observed_at))
     detector, session = Detector(), Session()
     processor = worker.ObservationProcessor("test", detector, session)
     processor.process(worker.SourceFrame(object(), datetime.now(timezone.utc).isoformat(), 1, True))

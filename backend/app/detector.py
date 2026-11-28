@@ -160,6 +160,7 @@ class VehicleDetector:
                  *, adaptive_tracking: bool = False):
         import torch
         self.confidence_threshold = confidence_threshold
+        self.requested_device = device
         if device is None:
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
         else:
@@ -171,6 +172,10 @@ class VehicleDetector:
                         if adaptive_tracking else DirectVehicleTracker())
 
         self._load_rfdetr()
+        if self.model is None and self.device == "cuda" and self.requested_device is None:
+            logger.warning("RF-DETR CUDA initialization failed; retrying on CPU.")
+            self.device = "cpu"
+            self._load_rfdetr()
 
     def _load_rfdetr(self):
         try:

@@ -40,14 +40,15 @@ def traffic_level_for(camera, flow):
 def source_state(camera, now=None):
     if is_replay_source(camera):
         return "replay_not_live"
-    if camera.current_status not in {"live", "live_fresh", "stale", "recovering"}:
+    if camera.current_status not in {"live", "live_fresh", "live_estimated", "stale", "recovering"}:
         return camera.current_status
     if camera.last_measurement_time is None:
         return "recovering" if camera.current_status == "recovering" else "offline"
     age = ((now or datetime.now(timezone.utc)) - utc_time(camera.last_measurement_time)).total_seconds()
     if age < 0 or age > OFFLINE_THRESHOLD_SECONDS:
         return "offline"
-    if age > STALE_THRESHOLD_SECONDS:
+    stale_limit = 180 if camera.current_status == "live_estimated" else STALE_THRESHOLD_SECONDS
+    if age > stale_limit:
         return "stale"
     return camera.current_status
 

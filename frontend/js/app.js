@@ -8,6 +8,7 @@ let currentCameraId = null;
 let currentStatusTimer = null;
 let hlsInstance = null;
 let augmentedWs = null;
+let detectionStateTimer = null;
 let currentVideoMode = "raw";
 
 function getFollowedList() {
@@ -257,7 +258,7 @@ function renderStatusData(data) {
   statusBadge.className = "badge";
 
   let badgeText = data.status || "Unknown";
-  if (!data.is_replay && (data.status === "live" || data.status === "live_fresh")) {
+  if (!data.is_replay && (data.status === "live" || data.status === "live_fresh" || data.status === "live_estimated")) {
     statusBadge.classList.add("badge-live");
     badgeText = "Live";
   } else if (data.status === "stale") {
@@ -287,7 +288,7 @@ function renderStatusData(data) {
   }
 
   const isReplay = Boolean(data.is_replay) || ["replay", "replay_not_live"].includes(data.status);
-  const isLive = !isReplay && ["live", "live_fresh"].includes(data.status);
+  const isLive = !isReplay && ["live", "live_fresh", "live_estimated"].includes(data.status);
   const liveIndicator = document.getElementById("live-indicator-overlay");
   if (liveIndicator) {
     liveIndicator.style.display = isLive ? "flex" : "none";
@@ -295,7 +296,7 @@ function renderStatusData(data) {
 
   const vidStatusTag = document.getElementById("vid-status-tag");
   if (vidStatusTag) {
-    vidStatusTag.innerText = isReplay ? "Replay · Not live" : (isLive ? "Live source" : `Source: ${badgeText}`);
+    vidStatusTag.innerText = isReplay ? "Replay · Not live" : (isLive ? (data.estimated ? "Live source · estimated time" : "Live source") : `Source: ${badgeText}`);
     vidStatusTag.style.color = isReplay ? "#c084fc" : (isLive ? "#22c55e" : "#fbbf24");
   }
 
@@ -352,67 +353,91 @@ function setupVideoPlayer(cam) {
   const videoEl = document.getElementById("raw-video-player");
   const overlayCanvas = document.getElementById("detection-overlay-canvas");
   const cvOfflineNotice = document.getElementById("cv-offline-notice");
-
-  if (hlsInstance) {
-    hlsInstance.destroy();
-    hlsInstance = null;
-  }
-  if (augmentedWs) {
-    augmentedWs.close();
-    augmentedWs = null;
-  }
-
+  if (detectionStateTimer) { clearInterval(detectionStateTimer); detectionStateTimer = null; }
+  if (hlsInstance) { hlsInstance.destroy(); hlsInstance = null; }
+  if (augmentedWs) { augmentedWs.close(); augmentedWs = null; }
   videoEl.pause();
   videoEl.removeAttribute("src");
   videoEl.load();
-  if (!cam || !cam.stream_url) {
-    document.getElementById("video-display-area").style.display = "none";
-    return;
-  }
+  overlayCanvas.style.display = currentVideoMode === "augmented" ? "block" : "none";
+  if (!cam || !cam.stream_url) { document.getElementById("video-display-area").style.display = "none"; return; }
   document.getElementById("video-display-area").style.display = "block";
-
   videoEl.onerror = () => {
     document.getElementById("live-indicator-overlay").style.display = "none";
     document.getElementById("vid-status-tag").textContent = "Video unavailable";
   };
-  if (currentVideoMode === "raw") {
-    overlayCanvas.style.display = "none";
-    videoEl.style.display = "block";
-    cvOfflineNotice.style.display = "none";
-
-    if (Hls.isSupported() && cam.stream_url.endsWith(".m3u8")) {
-      hlsInstance = new Hls({ enableWorker: true, lowLatencyMode: true });
-      hlsInstance.loadSource(cam.stream_url);
-      hlsInstance.attachMedia(videoEl);
-      hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => videoEl.play().catch(() => {}));
-    } else {
-      videoEl.src = cam.stream_url;
-      videoEl.play().catch(() => {});
-    }
+  videoEl.style.display = "block";
+  cvOfflineNotice.style.display = currentVideoMode === "augmented" ? "flex" : "none";
+  const lowLatency = currentVideoMode === "augmented";
+  if (Hls.isSupported() && cam.stream_url.endsWith(".m3u8")) {
+    hlsInstance = new Hls({ enableWorker: true, lowLatencyMode: true, maxBufferLength: lowLatency ? 3 : 6 });
+    hlsInstance.loadSource(cam.stream_url);
+    hlsInstance.attachMedia(videoEl);
+    hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => videoEl.play().catch(() => {}));
   } else {
-    videoEl.pause();
-    videoEl.style.display = "none";
-    overlayCanvas.style.display = "block";
-
-    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${location.host}/api/cameras/${encodeURIComponent(cam.id)}/ws`;
-    augmentedWs = new WebSocket(wsUrl);
-    augmentedWs.binaryType = "blob";
-
-    const ctx = overlayCanvas.getContext("2d");
-    augmentedWs.onmessage = async (evt) => {
-      cvOfflineNotice.style.display = "none";
-      const blob = evt.data;
-      const bmp = await createImageBitmap(blob);
-      ctx.drawImage(bmp, 0, 0, overlayCanvas.width, overlayCanvas.height);
-    };
-
-    augmentedWs.onclose = () => {
-      if (currentVideoMode === "augmented") {
-        cvOfflineNotice.style.display = "flex";
-      }
-    };
+    videoEl.src = cam.stream_url;
+    videoEl.play().catch(() => {});
   }
+  if (currentVideoMode !== "augmented") return;
+  const ctx = overlayCanvas.getContext("2d");
+  const tracks = new Map();
+  let targetBoxes = [];
+  let inactivePolls = 0;
+  let lastDetectionAt = 0;
+  const maxBoxAgeMs = 1500;
+  const maxTransientInactivePolls = 16; // 8 seconds at the 500 ms polling interval.
+  const drawOverlay = () => {
+    ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+    for (const item of targetBoxes) {
+      const previous = tracks.get(item.id) || item.box;
+      const box = previous.map((v, i) => v + (item.box[i] - v) * 0.22);
+      tracks.set(item.id, box);
+      const [x1, y1, x2, y2] = box;
+      ctx.strokeStyle = "#22c55e";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      const label = "ID " + item.id + " (" + Number(item.confidence).toFixed(2) + ")";
+      ctx.font = "12px sans-serif";
+      const width = ctx.measureText(label).width + 8;
+      ctx.fillStyle = "rgba(15, 23, 42, .88)";
+      ctx.fillRect(x1, Math.max(0, y1 - 18), width, 18);
+      ctx.fillStyle = "#fff";
+      ctx.fillText(label, x1 + 4, Math.max(13, y1 - 5));
+    }
+    requestAnimationFrame(drawOverlay);
+  };
+  drawOverlay();
+  const refreshDetectionState = async () => {
+    try {
+      const response = await fetch("/api/cameras/" + encodeURIComponent(cam.id) + "/detection-state", { cache: "no-store" });
+      if (response.ok) {
+        const state = await response.json();
+        if (state.active) {
+          inactivePolls = 0;
+          lastDetectionAt = Date.now();
+          targetBoxes = state.boxes || [];
+          cvOfflineNotice.style.display = "none";
+        } else {
+          inactivePolls += 1;
+          if (lastDetectionAt && Date.now() - lastDetectionAt > maxBoxAgeMs) {
+            targetBoxes = [];
+            tracks.clear();
+          }
+          if (inactivePolls >= maxTransientInactivePolls) {
+            cvOfflineNotice.style.display = "flex";
+          }
+        }
+      }
+    } catch (e) {
+      if (lastDetectionAt && Date.now() - lastDetectionAt > maxBoxAgeMs) {
+        targetBoxes = [];
+        tracks.clear();
+      }
+      cvOfflineNotice.style.display = "flex";
+    }
+  };
+  refreshDetectionState();
+  detectionStateTimer = setInterval(refreshDetectionState, 500);
 }
 
 document.addEventListener("DOMContentLoaded", () => {

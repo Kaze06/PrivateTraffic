@@ -40,3 +40,6 @@ uploads/*
 demo-uploads/
 artifacts/*.log
 artifacts/*.pid
+
+artifacts/runtime/
+artifacts/recording-review/

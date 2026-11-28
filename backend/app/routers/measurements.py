@@ -47,7 +47,7 @@ def submit_measurement(payload: MeasurementCreate, db: Session = Depends(get_db)
             if ts < utc_time(cam.recording_time):
                 raise HTTPException(status_code=422, detail="Replay observation cannot precede recording_time")
         else:
-            if payload.source_status not in {"live", "live_fresh"}:
+            if payload.source_status not in {"live", "live_fresh", "live_estimated"}:
                 raise HTTPException(status_code=422, detail="Valid live observations require a live source status")
         latest = db.query(TrafficMeasurementModel).filter(
             TrafficMeasurementModel.camera_id == cam.id,
@@ -68,7 +68,7 @@ def submit_measurement(payload: MeasurementCreate, db: Session = Depends(get_db)
         )
         if interrupted:
             evaluate_threshold_crossing(db, cam.id, 0, "recovering", False, validity="invalid")
-    source_status = "replay_not_live" if replay else ("live" if valid else "recovering")
+    source_status = "replay_not_live" if replay else (payload.source_status if valid else "recovering")
     level = traffic_level_for(cam, payload.flow_per_minute) if valid else "unable_to_determine"
     measurement = TrafficMeasurementModel(
         camera_id=cam.id, timestamp=ts if ts is not None else null(),

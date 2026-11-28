@@ -269,8 +269,8 @@ def get_camera_current_status(
     has_active = bool(meta and meta["is_replay"] == replay)
     usable = bool(latest_meas and latest_meas.validity == "valid" and latest_meas.is_replay == replay)
     if not replay:
-        usable = usable and current_status in {"live", "live_fresh"} and seconds_since is not None and 0 <= seconds_since <= 60
-        if current_status in {"live", "live_fresh"} and not usable:
+        usable = usable and current_status in {"live", "live_fresh", "live_estimated"} and seconds_since is not None and 0 <= seconds_since <= (180 if current_status == "live_estimated" else 60)
+        if current_status in {"live", "live_fresh", "live_estimated"} and not usable:
             current_status = "stale"
     else:
         usable = usable and bool(cam.recording_time) and utc_time(latest_meas.timestamp) >= utc_time(cam.recording_time)
@@ -284,6 +284,8 @@ def get_camera_current_status(
         reason = "calibration_unavailable"
 
     fallback_cams = [code for code in pilot_map.keys() if code != cam.camera_code] if is_pilot else []
+
+    estimated = bool(latest_meas and latest_meas.source_status == "live_estimated")
 
     return CurrentStatusResponse(
         camera_id=cam.id,
@@ -300,10 +302,16 @@ def get_camera_current_status(
         stream_url=cam.stream_url,
         seconds_since_update=seconds_since,
         has_augmented_stream=has_active,
-        is_replay=replay, recording_time=utc_time(cam.recording_time) if cam.recording_time else None, calibrated=calibration_valid(cam),
+        is_replay=replay, estimated=estimated, recording_time=utc_time(cam.recording_time) if cam.recording_time else None, calibrated=calibration_valid(cam),
         no_measurement_reason=reason,
         failover_candidates=fallback_cams
     )
+
+@router.get("/{camera_id:path}/detection-state")
+def get_detection_state(camera_id: str):
+    cam_id = urllib.parse.unquote(camera_id)
+    meta = frame_metadata(cam_id)
+    return {"active": bool(meta), "sequence": meta.get("sequence") if meta else None, "boxes": meta.get("boxes", []) if meta else []}
 
 @router.get("/{camera_id:path}/stream")
 async def get_augmented_video_stream(camera_id: str):

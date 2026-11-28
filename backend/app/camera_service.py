@@ -36,8 +36,19 @@ def load_pilot_codes() -> Dict[str, Dict[str, Any]]:
     return {item["camera_code"]: item for item in data if "camera_code" in item}
 
 def initialize_camera_database(db: Session) -> int:
-    if db.query(CameraSourceModel).count() > 0:
-        return db.query(CameraSourceModel).count()
+    existing_count = db.query(CameraSourceModel).count()
+    if existing_count > 0:
+        pilot_map = load_pilot_codes()
+        for camera in db.query(CameraSourceModel).filter(CameraSourceModel.is_pilot == True).all():
+            config = pilot_map.get(camera.camera_code, {})
+            if config.get("calibration_t1") is not None:
+                camera.calibration_t1 = config["calibration_t1"]
+            if config.get("calibration_t2") is not None:
+                camera.calibration_t2 = config["calibration_t2"]
+            if config.get("calibration_note"):
+                camera.calibration_note = config["calibration_note"]
+        db.commit()
+        return existing_count
 
     try:
         with open(JSON_511MN_PATH, "r", encoding="utf-8") as f:

@@ -28,6 +28,7 @@ from app.health_monitor import MAX_SOURCE_GAP_SECONDS
 logger = logging.getLogger("RFDETR-Worker")
 API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
 FRAME_INTERVAL = 1 / 30
+RECEIPT_TIME_MODE = os.getenv('PRIVATE_TRAFFIC_RECEIPT_TIME_MODE', '0') == '1'
 
 
 def parse_source_time(value):
@@ -56,7 +57,7 @@ class MonotonicPacedReader:
         self.timestamp_adapter = timestamp_adapter
         self.running = True
         self.ended = False
-        self.frame_queue = queue.Queue(maxsize=180 if self.is_replay else 2)
+        self.frame_queue = queue.Queue(maxsize=180 if self.is_replay else 1)
         self.thread = threading.Thread(target=self._capture_thread, daemon=True)
         self.thread.start()
 
@@ -169,9 +170,93 @@ class HLSSegmentReader:
         self.thread.join(timeout=2)
 
 
+class PyAVLiveReader:
+    """Reconnectable HLS reader for live feeds; timestamps are assigned on receipt."""
+    def __init__(self, stream_url):
+        self.stream_url = stream_url
+        self.is_replay = False
+        self.ended = False
+        self.running = True
+        self.sequence = 0
+        self.frame_queue = queue.Queue(maxsize=1)
+        self.thread = threading.Thread(target=self._capture_thread, daemon=True)
+        self.thread.start()
+
+    def _capture_thread(self):
+        import av
+        while self.running:
+            container = None
+            try:
+                container = av.open(self.stream_url, options={
+                    "reconnect": "1", "reconnect_streamed": "1",
+                    "reconnect_delay_max": "5", "rw_timeout": "10000000",
+                })
+                # PyAV can decode a whole live HLS segment as fast as possible,
+                # then wait for the next ~10 second segment. Pace display frames
+                # by their media clock so detection output follows the source
+                # instead of arriving in bursts.
+                pace_started_at = time.monotonic()
+                media_started_at = None
+                for frame in container.decode(video=0):
+                    if not self.running:
+                        break
+                    media_time = getattr(frame, "time", None)
+                    if media_time is None:
+                        pts = getattr(frame, "pts", None)
+                        time_base = getattr(frame, "time_base", None)
+                        if pts is not None and time_base is not None:
+                            media_time = float(pts * time_base)
+                    if media_time is not None:
+                        media_time = float(media_time)
+                        if media_started_at is None or media_time < media_started_at:
+                            media_started_at = media_time
+                            pace_started_at = time.monotonic()
+                        else:
+                            target = pace_started_at + (media_time - media_started_at)
+                            delay = target - time.monotonic()
+                            if delay > 0:
+                                time.sleep(min(delay, 2.0))
+                    self.sequence += 1
+                    packet = SourceFrame(frame.to_ndarray(format="bgr24"), None, self.sequence, False,
+                                         "live_capture_timestamp_unavailable")
+                    try:
+                        self.frame_queue.put_nowait(packet)
+                    except queue.Full:
+                        try:
+                            self.frame_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            self.frame_queue.put_nowait(packet)
+                        except queue.Full:
+                            pass
+            except Exception as exc:
+                if self.running:
+                    logger.warning("Live HLS decode interrupted: %s", exc)
+                    time.sleep(1)
+            finally:
+                if container is not None:
+                    try:
+                        container.close()
+                    except Exception:
+                        pass
+
+    def get_paced_frame(self):
+        try:
+            return self.frame_queue.get(timeout=FRAME_INTERVAL)
+        except queue.Empty:
+            return None
+
+    def stop(self):
+        self.running = False
+        self.thread.join(timeout=3)
+
+
 def create_source_reader(source, local, replay, recording, adapter, hls_pdt=False):
     if hls_pdt and not replay:
         return HLSSegmentReader(source, trust_pdt=True)
+    if not replay and not local and source.startswith(("http://", "https://")):
+        return PyAVLiveReader(source)
     return MonotonicPacedReader(source, local, is_replay=replay,
                                 recording_time=recording, timestamp_adapter=adapter)
 
@@ -192,7 +277,7 @@ class SourceWindow:
             if gap <= 0:
                 self.reset()
                 raise ValueError("source_timestamp_not_increasing")
-            if gap > MAX_SOURCE_GAP_SECONDS:
+            if gap > (MAX_SOURCE_GAP_SECONDS * (3 if RECEIPT_TIME_MODE else 1)):
                 self.reset()
                 raise ValueError("source_window_interrupted")
         result = None
@@ -213,25 +298,39 @@ class SourceWindow:
 
 
 
-def write_shm_frame(camera_id, image, packet):
+def write_shm_frame(camera_id, image, packet, detections=None):
     import cv2
     ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
     if not ok:
         return
     path = get_shm_frame_path(camera_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(encoded.tobytes())
-    tmp.replace(path)
+    payload = encoded.tobytes()
     meta = path.with_suffix(".json")
-    tmp = meta.with_suffix(".tmp.json")
-    tmp.write_text(json.dumps({"usable": True,
+    boxes = []
+    if detections is not None and detections.tracker_id is not None:
+        for box, tid, conf in zip(detections.xyxy, detections.tracker_id, detections.confidence):
+            if int(tid) > 0:
+                boxes.append({"id": int(tid), "box": [float(v) for v in box], "confidence": float(conf)})
+    meta_payload = json.dumps({"usable": True,
                               "display_only": packet.observed_at is None,
                               "observed_at": packet.observed_at.isoformat() if packet.observed_at else None,
                               "is_replay": packet.is_replay, "written_at": time.time(),
-                              "sequence": f"{packet.observed_at.isoformat() if packet.observed_at else packet.sequence}:{packet.sequence}"}))
-    tmp.replace(meta)
-
+                              "boxes": boxes,
+                              "sequence": f"{packet.observed_at.isoformat() if packet.observed_at else packet.sequence}:{packet.sequence}"})
+    for attempt in range(8):
+        try:
+            frame_tmp = path.with_suffix(f".tmp.{os.getpid()}.{attempt}")
+            frame_tmp.write_bytes(payload)
+            frame_tmp.replace(path)
+            meta_tmp = meta.with_suffix(f".tmp.{os.getpid()}.{attempt}.json")
+            meta_tmp.write_text(meta_payload)
+            meta_tmp.replace(meta)
+            return
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(0.02)
 def get_camera_status(camera_id, session):
     import requests
     try:
@@ -299,7 +398,7 @@ class ObservationProcessor:
 
     def submit(self, payload, replay):
         payload.update(camera_id=self.camera_id, is_replay=replay,
-                       source_status="replay_not_live" if replay else "live")
+                       source_status="replay_not_live" if replay else ("live_estimated" if RECEIPT_TIME_MODE else "live"))
         response = self.session.post(f"{API_BASE_URL}/api/measurements", json=payload, timeout=5)
         response.raise_for_status()
 
@@ -321,13 +420,16 @@ class ObservationProcessor:
             return
         self.last_sequence = packet.sequence
         if packet.observed_at is None:
-            self.invalid(packet.reason or "source_timestamp_unavailable", packet.is_replay)
-            try:
-                annotated, _, _ = self.detector.process_frame(packet.image)
-                write_shm_frame(self.camera_id, annotated, packet)
-            except Exception:
-                pass
-            return
+            if not RECEIPT_TIME_MODE or packet.is_replay:
+                self.invalid(packet.reason or "source_timestamp_unavailable", packet.is_replay)
+                try:
+                    annotated, _, detections = self.detector.process_frame(packet.image)
+                    write_shm_frame(self.camera_id, annotated, packet, detections)
+                except Exception:
+                    pass
+                return
+            packet.observed_at = datetime.now(timezone.utc)
+            packet.reason = "receipt_time_estimate"
         try:
             observed = parse_source_time(packet.observed_at)
         except ValueError:
@@ -345,7 +447,7 @@ class ObservationProcessor:
             reason = str(exc) if isinstance(exc, (InferenceUnavailable, ValueError)) else "vehicle_inference_failed"
             self.invalid(reason, packet.is_replay, observed)
             return
-        write_shm_frame(self.camera_id, annotated, packet)
+        write_shm_frame(self.camera_id, annotated, packet, detections)
         self.last_invalid = None
         if result:
             self.submit(result, packet.is_replay)
@@ -423,7 +525,7 @@ def main():
                 if packet is not None:
                     last_packet_at = time.monotonic()
                     processor.process(packet)
-                elif reader.ended or time.monotonic() - last_packet_at > (35 if isinstance(reader, HLSSegmentReader) else 2):
+                elif reader.ended or time.monotonic() - last_packet_at > (35 if isinstance(reader, HLSSegmentReader) else (35 if isinstance(reader, PyAVLiveReader) else 2)):
                     processor.invalid("replay_ended" if reader.ended else "source_frames_unavailable", reader.is_replay)
             except requests.RequestException:
                 logger.exception("Measurement submission failed")

@@ -15,6 +15,10 @@ if ($existing) {
 
 $logs = Join-Path $root "artifacts\runtime"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
+$modelCache = Join-Path $logs 'model-cache'
+New-Item -ItemType Directory -Force -Path $modelCache | Out-Null
+$env:RF_HOME = $modelCache
+$env:ROBOFLOW_HOME = $modelCache
 
 $apiOut = Join-Path $logs "api.out.log"
 $apiErr = Join-Path $logs "api.err.log"

@@ -5,8 +5,6 @@ pydantic
 python-dateutil
 rfdetr==1.12.1
 supervision
-torch
-torchvision
 opencv-python-headless
 numpy
 requests

@@ -33,6 +33,7 @@ class CurrentStatusResponse(BaseModel):
     is_replay: bool = False
     recording_time: Optional[datetime] = None
     calibrated: bool = False
+    estimated: bool = False
     no_measurement_reason: Optional[str] = None
 
 class SourceComplianceResponse(BaseModel):

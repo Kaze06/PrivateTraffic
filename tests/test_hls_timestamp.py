@@ -158,12 +158,15 @@ def test_reconnect_rejects_backward_clock_even_after_invalid_marker():
     assert events[-1] == ("invalid", "hls_source_time_not_increasing")
 
 
-def test_custom_adapter_and_replay_keep_original_reader(monkeypatch):
+def test_live_http_uses_paced_hls_reader_and_replay_keeps_original_reader(monkeypatch):
     import run_detector_worker as worker
-    captured = []
-    monkeypatch.setattr(worker, "MonotonicPacedReader", lambda *args, **kwargs: captured.append((args, kwargs)))
+    live = []
+    replay = []
+    monkeypatch.setattr(worker, "PyAVLiveReader", lambda *args, **kwargs: live.append((args, kwargs)))
+    monkeypatch.setattr(worker, "MonotonicPacedReader", lambda *args, **kwargs: replay.append((args, kwargs)))
     adapter = object()
     worker.create_source_reader(URL, False, False, None, adapter, False)
-    worker.create_source_reader("clip.mp4", True, True, START, None, True)
-    assert captured[0][1]["timestamp_adapter"] is adapter
-    assert captured[1][1]["is_replay"] and captured[1][1]["recording_time"] == START
+    worker.create_source_reader("clip.mp4", True, True, START, None, False)
+    assert live[0][0] == (URL,)
+    assert replay[0][1]["timestamp_adapter"] is None
+    assert replay[0][1]["is_replay"] and replay[0][1]["recording_time"] == START

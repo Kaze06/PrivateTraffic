@@ -38,7 +38,12 @@ def frame_metadata(camera_id):
 def clear_frame(camera_id):
     path = get_shm_frame_path(camera_id)
     for target in (path, path.with_suffix(".json")):
-        target.unlink(missing_ok=True)
+        try:
+            target.unlink(missing_ok=True)
+        except PermissionError:
+            # The browser may hold the current frame while the worker switches sources.
+            # Leaving one last frame is preferable to killing the detector process.
+            pass
 
 
 class VideoStreamManager:

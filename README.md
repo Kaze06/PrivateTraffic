@@ -15,6 +15,10 @@ powershell -ExecutionPolicy Bypass -File tools/start.ps1
 
 The setup script creates `.venv` inside the repository, installs the API, video, PyTorch and RF-DETR runtime, and runs a fail-fast dependency check. The first model startup may download RF-DETR Nano weights into the model package cache. The start script then launches both the formal FastAPI service and the detector worker. Open http://127.0.0.1:8000/ and select a Pilot Camera.
 
+On Windows with an NVIDIA GPU, `setup.ps1` first tries the tested CUDA 12.8 PyTorch profile. If the driver or hardware cannot use it, setup automatically installs the pinned CPU profile instead. On a CPU-only machine it installs the same CPU profile. RF-DETR also checks CUDA again at model startup and retries on CPU if CUDA initialization fails. To force the CPU profile on a GPU machine, run `powershell -ExecutionPolicy Bypass -File tools/setup.ps1 -CpuOnly`.
+
+The setup and start scripts must be run from the repository checkout. They always use `.venv\Scripts\python.exe`, keep model files under `artifacts\runtime\model-cache`, and fail instead of silently using a global Python installation. Do not start a second API or detector worker manually while the formal service is running.
+
 When a source has no authoritative capture timestamp, Detection view can still show display-only RF-DETR boxes, while the system withholds live counts and alerts. Visual inference can be inspected without promoting receipt time to a false measurement time.
 
 Stop the formal application with:
@@ -27,11 +31,12 @@ Do not use `tools/demo_server.py` for the formal demonstration. It is a syntheti
 
 ## Run the dashboard manually
 
-Use Python 3.10 or newer. From the repository root:
+Use Python 3.10 or newer. Prefer the setup script above. For a manual install, install the public dependencies and then choose exactly one inference profile:
 
 ```powershell
-python -m venv .venv
 .venv/Scripts/python -m pip install -r requirements.txt
+.venv/Scripts/python -m pip install -r requirements-gpu-cu128.txt  # NVIDIA/CUDA 12.8
+# or: .venv/Scripts/python -m pip install -r requirements-cpu.txt
 .venv/Scripts/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
