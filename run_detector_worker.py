@@ -304,15 +304,11 @@ def write_shm_frame(camera_id, image, packet):
         return
     path = get_shm_frame_path(camera_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(encoded.tobytes())
-    tmp.replace(path)
+    path.write_bytes(encoded.tobytes())
     meta = path.with_suffix(".json")
-    meta_tmp = path.with_suffix(".json.tmp")
-    meta_tmp.write_text(json.dumps({"usable": True, "observed_at": packet.observed_at.isoformat(),
+    meta.write_text(json.dumps({"usable": True, "observed_at": packet.observed_at.isoformat(),
                                     "is_replay": packet.is_replay, "written_at": time.time(),
                                     "sequence": f"{packet.observed_at.isoformat()}:{packet.sequence}"}))
-    meta_tmp.replace(meta)
 
 
 def get_camera_status(camera_id, session):
