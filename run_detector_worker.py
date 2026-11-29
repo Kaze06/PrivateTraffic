@@ -19,6 +19,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
+os.environ.setdefault("OPENCV_LOG_LEVEL", "SILENT")
+os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", (
+    "reconnect;1|"
+    "reconnect_at_eof;1|"
+    "reconnect_streamed;1|"
+    "reconnect_delay_max;1|"
+    "rw_timeout;1000000|"
+    "stimeout;1000000|"
+    "http_persistent;1|"
+    "user_agent;Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+))
+
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR / "backend"))
 from app.detector import VehicleDetector, InferenceUnavailable
@@ -27,7 +40,10 @@ from app.health_monitor import MAX_SOURCE_GAP_SECONDS
 
 logger = logging.getLogger("RFDETR-Worker")
 API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
-FRAME_INTERVAL = 1 / 30
+NATIVE_WIDTH = 720
+NATIVE_HEIGHT = 480
+TARGET_FPS = 30.0
+FRAME_INTERVAL = 1.0 / TARGET_FPS
 
 
 def parse_source_time(value):
@@ -58,18 +74,31 @@ class MonotonicPacedReader:
         self.receipt_time = receipt_time and not self.is_replay
         self.running = True
         self.ended = False
-        self.frame_queue = queue.Queue(maxsize=180 if self.is_replay else 2)
+        self.frame_queue = queue.Queue(maxsize=180)
         self.thread = threading.Thread(target=self._capture_thread, daemon=True)
         self.thread.start()
 
     def _capture_thread(self):
         import cv2
         cap = cv2.VideoCapture(self.stream_url)
+        if not self.is_replay:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
         sequence = 0
+        fail_count = 0
         pace_start = time.monotonic()
         previous_position = None
         try:
             while self.running:
+                if not cap.isOpened() or fail_count >= 10:
+                    cap.release()
+                    time.sleep(0.5)
+                    if not self.running:
+                        break
+                    cap = cv2.VideoCapture(self.stream_url)
+                    if not self.is_replay:
+                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+                    fail_count = 0
+                    continue
                 try:
                     ret, frame = cap.read()
                 except Exception:
@@ -78,10 +107,13 @@ class MonotonicPacedReader:
                     if self.is_replay:
                         self.ended = True
                         break
-                    cap.release()
-                    time.sleep(0.5)
-                    cap = cv2.VideoCapture(self.stream_url)
+                    fail_count += 1
+                    time.sleep(0.04)
                     continue
+                fail_count = 0
+                h, w = frame.shape[:2]
+                if (w, h) != (NATIVE_WIDTH, NATIVE_HEIGHT):
+                    frame = cv2.resize(frame, (NATIVE_WIDTH, NATIVE_HEIGHT), interpolation=cv2.INTER_LINEAR)
                 sequence += 1
                 position = cap.get(cv2.CAP_PROP_POS_MSEC)
                 observed = None
@@ -144,12 +176,17 @@ class HLSSegmentReader:
         self.thread.start()
 
     def _capture_thread(self):
+        import cv2
         sequence = 0
         while self.running:
             for kind, value in self.clock.poll():
                 sequence += 1
                 if kind == "frame":
                     image, observed, identity = value
+                    if image is not None:
+                        h, w = image.shape[:2]
+                        if (w, h) != (NATIVE_WIDTH, NATIVE_HEIGHT):
+                            image = cv2.resize(image, (NATIVE_WIDTH, NATIVE_HEIGHT), interpolation=cv2.INTER_LINEAR)
                     packet = SourceFrame(image, observed, identity, False)
                 else:
                     packet = SourceFrame(None, None, ("invalid", sequence), False, value)
@@ -267,11 +304,15 @@ def write_shm_frame(camera_id, image, packet):
         return
     path = get_shm_frame_path(camera_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(encoded.tobytes())
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(encoded.tobytes())
+    tmp.replace(path)
     meta = path.with_suffix(".json")
-    meta.write_text(json.dumps({"usable": True, "observed_at": packet.observed_at.isoformat(),
-                                "is_replay": packet.is_replay, "written_at": time.time(),
-                                "sequence": f"{packet.observed_at.isoformat()}:{packet.sequence}"}))
+    meta_tmp = path.with_suffix(".json.tmp")
+    meta_tmp.write_text(json.dumps({"usable": True, "observed_at": packet.observed_at.isoformat(),
+                                    "is_replay": packet.is_replay, "written_at": time.time(),
+                                    "sequence": f"{packet.observed_at.isoformat()}:{packet.sequence}"}))
+    meta_tmp.replace(meta)
 
 
 def get_camera_status(camera_id, session):
@@ -430,6 +471,7 @@ def main():
     processor = None
     next_focus_check = 0
     last_packet_at = time.monotonic()
+    next_frame_time = time.monotonic()
     try:
         while True:
             now = time.monotonic()
@@ -457,13 +499,20 @@ def main():
                         camera_id = active_id
                         receipt_time = args.receipt_time and not replay
                         reader = create_source_reader(source, local, replay, recording, adapter, args.hls_pdt, receipt_time)
+                        if not replay and not isinstance(reader, HLSSegmentReader):
+                            for _ in range(60):
+                                if reader.frame_queue.qsize() >= 25:
+                                    break
+                                time.sleep(0.01)
                         detector.reset()
                         processor = ObservationProcessor(camera_id, detector, session,
                             "system_received" if receipt_time else "source_observation")
                         signature = new_signature
-                        last_packet_at = now
+                        last_packet_at = time.monotonic()
+                        next_frame_time = time.monotonic()
             if reader is None:
                 time.sleep(0.1)
+                next_frame_time = time.monotonic()
                 continue
             packet = reader.get_paced_frame()
             try:
@@ -475,6 +524,13 @@ def main():
             except requests.RequestException:
                 logger.exception("Measurement submission failed")
                 processor.window.reset()
+
+            next_frame_time += FRAME_INTERVAL
+            sleep_time = next_frame_time - time.monotonic()
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+            elif sleep_time < -0.10:
+                next_frame_time = time.monotonic()
     except KeyboardInterrupt:
         pass
     finally:

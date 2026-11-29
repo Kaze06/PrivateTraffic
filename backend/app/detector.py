@@ -24,13 +24,20 @@ class InferenceUnavailable(RuntimeError):
 
 
 def predict_vehicles(engine, frame_rgb, threshold):
+    import numpy as np
+    import supervision as sv
     if engine is None:
         raise InferenceUnavailable("vehicle_model_unavailable")
     try:
         detections = engine.predict(frame_rgb, threshold=threshold)
         if detections.class_id is None:
             raise ValueError("Missing category IDs")
-        return detections[[int(cid) in COCO_VEHICLE_CLASS_IDS for cid in detections.class_id]]
+        if len(detections.class_id) == 0:
+            return sv.Detections.empty()
+        mask = np.array([int(cid) in COCO_VEHICLE_CLASS_IDS for cid in detections.class_id], dtype=bool)
+        if np.any(mask):
+            return detections[mask]
+        return sv.Detections.empty()
     except Exception as exc:
         raise InferenceUnavailable("vehicle_inference_failed") from exc
 
