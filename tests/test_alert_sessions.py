@@ -46,6 +46,8 @@ def observe(factory, flow, *, changes=None, referenced=True, argument_changes=No
                   is_replay=False, window_seconds=60, validity="valid")
     values.update(changes or {})
     with factory() as db:
+        if values["source_status"] == "live_estimated":
+            db.get(CameraSourceModel, "test").current_status = "live_estimated"
         m = TrafficMeasurementModel(**values)
         db.add(m)
         db.commit()
@@ -80,6 +82,20 @@ def test_initial_high_baseline_crossing_sustained_and_rearm(setup):
         assert all(e["measurement_id"] and e["rule_id"] == created["id"] for e in result)
         with factory() as db:
             assert db.get(AlertRuleModel, created["id"]).was_above is True
+
+
+def test_live_estimated_measurements_trigger_page_session_alert(setup):
+    client, factory = setup
+    with client.websocket_connect("/api/alerts/session") as ws:
+        session = ws.receive_json()["session_id"]
+        rule(client, session, 24)
+        estimated = {"source_status": "live_estimated"}
+        assert not observe(factory, 20, changes=estimated)
+        assert observe(factory, 25, changes=estimated)
+        result = events(client, session)
+        assert len(result) == 1
+        assert result[0]["flow_at_trigger"] == 25
+        assert result[0]["threshold_vpm"] == 24
 
 
 def test_scopes_and_disable_do_not_change_other_page(setup):

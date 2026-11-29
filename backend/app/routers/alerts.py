@@ -22,6 +22,7 @@ router = APIRouter(prefix="/api/alerts", tags=["Alerts"])
 SESSION_TIMEOUT_SECONDS = 20
 # SourceWindow accepts frame gaps up to 5s; its next window ends on a frame.
 SOURCE_WINDOW_JITTER_SECONDS = 5
+LIVE_ALERT_STATUSES = {"live", "live_fresh", "live_estimated"}
 _sessions = {}
 _lock = threading.RLock()
 
@@ -80,13 +81,13 @@ def evaluate_threshold_crossing(db: Session, camera_id: str, flow_vpm: float,
         rules = db.query(AlertRuleModel).filter_by(camera_id=camera_id, enabled=True).all()
         measurement = db.get(TrafficMeasurementModel, measurement_id) if measurement_id is not None else None
         valid = (measurement is not None and not is_replay and validity == "valid"
-                 and source_status in ("live", "live_fresh"))
+                 and source_status in LIVE_ALERT_STATUSES)
         camera = db.get(CameraSourceModel, camera_id)
-        valid = valid and camera is not None and camera.current_status in ("live", "live_fresh")
+        valid = valid and camera is not None and camera.current_status in LIVE_ALERT_STATUSES
         if valid:
             age = (now - _utc(measurement.timestamp)).total_seconds() if measurement.timestamp else -1
             valid = (measurement.camera_id == camera_id and measurement.validity == "valid"
-                     and not measurement.is_replay and measurement.source_status in ("live", "live_fresh")
+                     and not measurement.is_replay and measurement.source_status in LIVE_ALERT_STATUSES
                      and 0 <= age <= 60 and math.isfinite(flow_vpm)
                      and measurement.flow_per_minute == flow_vpm and measurement.window_seconds == 60
                      and measurement.vehicle_count == flow_vpm and flow_vpm >= 0)
@@ -102,7 +103,7 @@ def evaluate_threshold_crossing(db: Session, camera_id: str, flow_vpm: float,
                 TrafficMeasurementModel.id < measurement.id,
             ).order_by(TrafficMeasurementModel.id.desc()).first()
         continuous = bool(previous and previous.timestamp and previous.validity == "valid"
-                          and not previous.is_replay and previous.source_status in ("live", "live_fresh"))
+                          and not previous.is_replay and previous.source_status in LIVE_ALERT_STATUSES)
         if continuous:
             source_gap = (_utc(measurement.timestamp) - _utc(previous.timestamp)).total_seconds()
             continuous = 0 < source_gap <= measurement.window_seconds + SOURCE_WINDOW_JITTER_SECONDS
