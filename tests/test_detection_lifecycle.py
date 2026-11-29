@@ -1,4 +1,5 @@
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
@@ -35,24 +36,27 @@ class FakeProcess:
         self.returncode = -9
 
 
-def test_manager_starts_once_reuses_worker_and_stops(monkeypatch):
+def test_manager_reuses_same_camera_but_restarts_when_camera_changes(monkeypatch):
     manager = DetectorManager()
     process = FakeProcess()
     calls = []
 
     def fake_popen(args, **kwargs):
         calls.append((args, kwargs))
-        return process
+        return process if len(calls) == 1 else FakeProcess()
 
     monkeypatch.setattr("app.detector_manager.subprocess.Popen", fake_popen)
     monkeypatch.setattr("app.detector_manager.frame_metadata", lambda camera_id: None)
 
     first = manager.start("camera-a", "http://127.0.0.1:8002/")
+    repeated = manager.start("camera-a", "http://127.0.0.1:8002/")
     second = manager.start("camera-b", "http://127.0.0.1:8002/")
 
     assert first == {"state": "starting", "camera_id": "camera-a"}
+    assert repeated == first
     assert second == {"state": "starting", "camera_id": "camera-b"}
-    assert len(calls) == 1
+    assert len(calls) == 2
+    assert process.terminated
     assert calls[0][0][-1] == "--receipt-time"
     assert calls[0][1]["env"]["API_BASE_URL"] == "http://127.0.0.1:8002"
     assert Path(calls[0][1]["env"]["FRAME_DIR"]) == video_stream.SHM_DIR
@@ -95,7 +99,7 @@ def test_worker_frame_directories_are_isolated_by_api_process(monkeypatch, tmp_p
     assert first.is_dir() and second.is_dir()
 
 
-def test_detection_start_selects_live_camera_and_rejects_replay(monkeypatch):
+def test_detection_start_selects_live_and_dated_replay_and_rejects_missing_source_metadata(monkeypatch):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine)
@@ -104,7 +108,11 @@ def test_detection_start_selects_live_camera_and_rejects_replay(monkeypatch):
             CameraSourceModel(id="live-camera", title="Live", latitude=0, longitude=0,
                               stream_url="https://example.test/live.m3u8", current_status="initializing"),
             CameraSourceModel(id="replay-camera", title="Replay", latitude=0, longitude=0,
-                              stream_url="/uploads/clip.mp4", current_status="replay_not_live"),
+                              stream_url="/uploads/clip.mp4", current_status="replay_not_live",
+                              recording_time=datetime(2020, 1, 1, tzinfo=timezone.utc)),
+            CameraSourceModel(id="undated-replay", title="Undated replay", latitude=0, longitude=0,
+                              stream_url="/uploads/undated.mp4", current_status="replay_not_live"),
+            CameraSourceModel(id="missing-source", title="Missing source", latitude=0, longitude=0),
         ])
         db.commit()
 
@@ -127,12 +135,19 @@ def test_detection_start_selects_live_camera_and_rejects_replay(monkeypatch):
     with TestClient(app) as client:
         response = client.post("/api/detection/start", json={"camera_id": "live-camera"})
         replay = client.post("/api/detection/start", json={"camera_id": "replay-camera"})
+        undated = client.post("/api/detection/start", json={"camera_id": "undated-replay"})
+        missing = client.post("/api/detection/start", json={"camera_id": "missing-source"})
 
     assert response.status_code == 200
     assert response.json() == {"state": "starting", "camera_id": "live-camera"}
-    assert selected == ["live-camera"]
-    assert starts == [("live-camera", "http://testserver")]
-    assert replay.status_code == 409
+    assert replay.status_code == 200
+    assert replay.json() == {"state": "starting", "camera_id": "replay-camera"}
+    assert selected == ["live-camera", "replay-camera"]
+    assert starts == [("live-camera", "http://testserver"), ("replay-camera", "http://testserver")]
+    assert undated.status_code == 409
+    assert undated.json()["detail"] == "Replay camera requires recording_time"
+    assert missing.status_code == 409
+    assert missing.json()["detail"] == "Camera source has no stream URL"
     engine.dispose()
 
 

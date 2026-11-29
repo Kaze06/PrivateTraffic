@@ -21,5 +21,7 @@ def test_additive_migration_preserves_legacy_records(tmp_path):
         assert connection.execute(text("SELECT id,vehicle_count,window_seconds,validity,timestamp_basis FROM traffic_measurements")).one() == (7,12,60,'valid','source_observation')
         assert connection.execute(text("SELECT id,session_id,was_above FROM alert_rules")).one() == (3,None,None)
         assert connection.execute(text("SELECT reason,measurement_id FROM alert_events")).one() == ('original event',None)
+        assert connection.execute(text("SELECT replay_run_id FROM camera_sources")).scalar() is None
+        assert connection.execute(text("SELECT replay_run_id FROM traffic_measurements")).scalar() is None
     assert 'ix_alert_rules_session_id' in {i['name'] for i in inspect(engine).get_indexes('alert_rules')}
     engine.dispose()

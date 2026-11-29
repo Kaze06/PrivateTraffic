@@ -35,6 +35,9 @@ def submit_measurement(payload: MeasurementCreate, db: Session = Depends(get_db)
     if payload.is_replay and not configured_replay and cam.recording_time is None:
         raise HTTPException(status_code=409, detail="Replay configuration is not active; this report belongs to a retired source")
     replay = bool(payload.is_replay or configured_replay)
+    replay_run_id = cam.replay_run_id if replay else None
+    if payload.replay_run_id is not None and payload.replay_run_id != replay_run_id:
+        raise HTTPException(status_code=409, detail="This report belongs to a retired replay run")
     if replay and payload.timestamp_basis != "source_observation":
         raise HTTPException(status_code=422, detail="Replay measurements use recording time")
     valid = payload.validity == "valid"
@@ -60,11 +63,14 @@ def submit_measurement(payload: MeasurementCreate, db: Session = Depends(get_db)
         else:
             if payload.source_status not in {"live", "live_fresh"}:
                 raise HTTPException(status_code=422, detail="Valid live observations require a live source status")
-        latest = db.query(TrafficMeasurementModel).filter(
+        latest_query = db.query(TrafficMeasurementModel).filter(
             TrafficMeasurementModel.camera_id == cam.id,
             TrafficMeasurementModel.validity == "valid",
             TrafficMeasurementModel.is_replay == replay,
-        ).order_by(TrafficMeasurementModel.timestamp.desc()).first()
+        )
+        if replay:
+            latest_query = latest_query.filter(TrafficMeasurementModel.replay_run_id == replay_run_id)
+        latest = latest_query.order_by(TrafficMeasurementModel.timestamp.desc()).first()
         if latest and ts <= utc_time(latest.timestamp):
             raise HTTPException(status_code=409, detail="Duplicate or late observation rejected")
     elif not payload.no_measurement_reason or not payload.no_measurement_reason.strip():
@@ -88,6 +94,7 @@ def submit_measurement(payload: MeasurementCreate, db: Session = Depends(get_db)
         window_seconds=payload.window_seconds, validity=payload.validity,
         no_measurement_reason=payload.no_measurement_reason if not valid else None,
         timestamp_basis=payload.timestamp_basis,
+        replay_run_id=replay_run_id,
         traffic_level=level, source_status=source_status, is_replay=replay,
     )
     db.add(measurement)

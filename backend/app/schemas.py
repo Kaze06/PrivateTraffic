@@ -14,6 +14,7 @@ class MeasurementCreate(BaseModel):
     validity: str = "valid"
     no_measurement_reason: Optional[str] = None
     timestamp_basis: str = "source_observation"
+    replay_run_id: Optional[str] = Field(default=None, max_length=64)
 
 class CurrentStatusResponse(BaseModel):
     camera_id: str
@@ -35,6 +36,7 @@ class CurrentStatusResponse(BaseModel):
     failover_candidates: List[str] = []
     is_replay: bool = False
     recording_time: Optional[datetime] = None
+    replay_run_id: Optional[str] = None
     calibrated: bool = False
     no_measurement_reason: Optional[str] = None
 

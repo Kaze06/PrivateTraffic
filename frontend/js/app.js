@@ -72,7 +72,7 @@ function formatIso(isoString) {
   }
 }
 
-async function loadCameras() {
+async function loadCameras(selectDefault = true) {
   try {
     const res = await fetch("/api/cameras");
     if (!res.ok) throw new Error("Failed to load camera sources");
@@ -92,8 +92,8 @@ async function loadCameras() {
     }
 
     const pilotCam = allCameras.find(c => c.is_default) || allCameras.find(c => c.is_pilot) || allCameras[0];
-    if (pilotCam) {
-      selectCamera(pilotCam.id, false);
+    if (pilotCam && selectDefault) {
+      await selectCamera(pilotCam.id, false);
     }
   } catch (err) {
     document.getElementById("camera-list").innerText = "Failed loading cameras.";
@@ -235,6 +235,9 @@ function measurementReasonText(reason) {
     source_observation_unavailable: "Waiting for the first valid measurement.",
     source_observation_not_fresh: "The latest measurement is out of date. Waiting for a fresh observation.",
     replay_media_timestamp_not_increasing: "Replay timing stopped advancing. Measurements are paused.",
+    replay_ended: "The recording ended before a complete 60-second count could be produced.",
+    replay_open_failed: "The recording could not be opened. Upload a playable MP4 and try again.",
+    replay_decode_failed: "The recording contains no decodable video frames.",
     live_capture_timestamp_unavailable: "Live video has no usable capture time. Measurements are paused.",
     source_timestamp_unavailable: "The observation time is unavailable. Measurements are paused.",
     source_timestamp_not_increasing: "Video timing stopped advancing. Waiting for a new observation.",
@@ -371,11 +374,19 @@ async function updateDetectionStatus(cameraId) {
     const status = await response.json();
     if (cameraId !== currentCameraId || currentVideoMode !== "augmented") return;
     if (status.state === "starting") {
-      setDetectionNotice("Starting vehicle detection", "Loading the detector and connecting to the selected camera.");
+      const camera = allCameras.find(c => c.id === cameraId);
+      const replay = camera && (camera.is_replay || camera.current_status === "replay_not_live");
+      setDetectionNotice("Starting vehicle detection", replay
+        ? "Loading the detector. The first replay count requires a complete 60-second source window."
+        : "Loading the detector and connecting to the selected camera.");
     } else if (status.state === "waiting_for_frame") {
       setDetectionNotice("No detection frames received", "Check that the camera is online and the detector can load.");
     } else if (status.state === "failed") {
       setDetectionNotice("Vehicle detection stopped", status.detail || `The detector exited with code ${status.exit_code}.`);
+    } else if (status.state === "completed") {
+      setDetectionNotice("Recording analysis finished", "Only complete 60-second windows produce counts. Switch to Raw video to play the recording again.");
+      clearInterval(detectionStatusTimer);
+      detectionStatusTimer = null;
     } else if (status.state === "idle") {
       setDetectionNotice("Starting vehicle detection", "Connecting to the selected live camera.");
     }
@@ -385,7 +396,11 @@ async function updateDetectionStatus(cameraId) {
 }
 
 async function startDetection(cameraId) {
-  setDetectionNotice("Starting vehicle detection", "Loading the detector and connecting to the selected camera.");
+  const camera = allCameras.find(c => c.id === cameraId);
+  const replay = camera && (camera.is_replay || camera.current_status === "replay_not_live");
+  setDetectionNotice("Starting vehicle detection", replay
+    ? "Loading the detector. The first replay count requires a complete 60-second source window."
+    : "Loading the detector and connecting to the selected camera.");
   let started = false;
   try {
     const response = await fetch("/api/detection/start", {
@@ -595,14 +610,20 @@ document.addEventListener("DOMContentLoaded", () => {
           msgEl.innerText = data.message || "Backup clip configured.";
         }
 
-        const targetCam = allCameras.find(c => c.camera_code === camCode);
-        if (targetCam) {
-          targetCam.stream_url = data.stream_url;
-          targetCam.current_status = "replay_not_live";
-          selectCamera(targetCam.id, true);
-        } else {
-          await loadCameras();
+        let targetCam = allCameras.find(c => c.id === data.camera_id);
+        if (!targetCam) {
+          await loadCameras(false);
+          targetCam = allCameras.find(c => c.id === data.camera_id);
         }
+        if (!targetCam) throw new Error("The uploaded recording's camera could not be loaded.");
+        targetCam.stream_url = data.stream_url;
+        targetCam.current_status = "replay_not_live";
+        targetCam.is_replay = true;
+        targetCam.recording_time = data.recording_time;
+        currentVideoMode = "augmented";
+        document.getElementById("btn-mode-augmented").classList.add("active");
+        document.getElementById("btn-mode-raw").classList.remove("active");
+        await selectCamera(targetCam.id, true);
       } catch (err) {
         if (msgEl) {
           msgEl.style.color = "#dc2626";
@@ -619,6 +640,10 @@ document.addEventListener("DOMContentLoaded", () => {
       try {
         const res = await fetch("/api/cameras/purge-replays", { method: "POST" });
         const json = await res.json();
+        if (!res.ok) throw new Error(json.detail || "Replay cleanup failed");
+        if (json.status === "partial") {
+          alert("Some recordings could not be removed. Camera states will be refreshed.");
+        }
         alert(json.message || "Replays purged.");
         location.reload();
       } catch (e) {

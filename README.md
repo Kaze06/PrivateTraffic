@@ -16,6 +16,10 @@ python -m venv .venv
 
 Open http://127.0.0.1:8000. The API serves the dashboard. Selecting **Detection view** starts the receipt-time detector automatically; switching back to **Raw video** stops it. The database is updated additively on startup. Existing records are not deleted.
 
+To count a recording in the browser, expand **Manage Backup Videos & Replays**, enter its camera code, select an MP4 and enter its original recording start in your computer's local timezone (seconds are supported). Uploading selects that camera and **Detection view** automatically. Replay observations use `recording_time + media position`, `timestamp_basis=source_observation` and `replay_not_live`; the LIVE badge remains hidden and live alerts are disabled for these observations. Each completed 60-second source window yields a count; use a clip longer than 60 seconds to include the boundary frame. CPU processing may take longer than the recording's running time.
+
+Recordings finish once rather than looping. The last full-window result stays visible after completion; a short tail does not become a valid minute. An unreadable/empty video produces an error instead of reconnecting forever. Each upload or restarted analysis gets an isolated replay-run ID, so older recordings can be analyzed again without displaying the previous recording's count or colliding with its timestamps. History is preserved. **Purge All Backups & Reset to Live** stops the managed detector before removing configured replay copies and restores the original feeds. See [Windows live/replay verification](docs/LIVE_REPLAY_COUNTING.md) for the complete procedure.
+
 The backend can be tested without downloading model weights. RF-DETR is pinned to 1.12.1; inference additionally needs the installed Torch/OpenCV dependencies and model weights. Source access, actual model inference and hardware throughput must be checked on the selected pilot.
 
 ## Run the detector

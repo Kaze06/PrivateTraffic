@@ -41,6 +41,9 @@ class DetectorManager:
 
     def start(self, camera_id: str, api_base_url: str):
         with self._lock:
+            if self._process is not None and self._camera_id != camera_id:
+                # An EOF-bound process cannot promise to pick up another camera.
+                self.stop()
             if self._process is not None and self._process.poll() is not None:
                 self._close_log()
                 self._process = None
@@ -78,6 +81,8 @@ class DetectorManager:
 
             exit_code = process.poll()
             if exit_code is not None:
+                if exit_code == 0:
+                    return {"state": "completed", "camera_id": self._camera_id, "exit_code": 0}
                 self._read_worker_error()
                 result = {"state": "failed", "camera_id": self._camera_id, "exit_code": exit_code}
                 if self._last_error:

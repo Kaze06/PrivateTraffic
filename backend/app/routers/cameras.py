@@ -24,6 +24,7 @@ from app.schemas import (
 from app.video_stream import stream_manager, get_shm_frame_path, frame_metadata, clear_frame
 from app.health_monitor import utc_time, source_state, is_replay_source, calibration_valid, traffic_level_for
 from app.routers.alerts import evaluate_threshold_crossing
+from app.detector_manager import detector_manager
 
 router = APIRouter(prefix="/api/cameras", tags=["Cameras & Status"])
 
@@ -179,11 +180,13 @@ async def upload_backup_replay(
         with open(disk_path, "wb") as buffer:
             shutil.copyfileobj(video_file.file, buffer)
         web_accessible_url = f"/uploads/{clean_filename}"
+    detector_manager.stop()
     if not is_replay_source(cam):
         cam.original_stream_url = cam.stream_url
     cam.stream_url = web_accessible_url
     cam.current_status = "replay_not_live"
     cam.recording_time = recording_time
+    cam.replay_run_id = uuid.uuid4().hex
     clear_frame(cam.id)
     db.commit()
     evaluate_threshold_crossing(db, cam.id, 0, "replay_not_live", True, validity="invalid")
@@ -195,11 +198,13 @@ async def upload_backup_replay(
         "mode": "replay_not_live",
         "stream_url": web_accessible_url,
         "recording_time": recording_time,
+        "replay_run_id": cam.replay_run_id,
         "message": f"Backup video configured for {camera_code}. Source set to 'replay_not_live'."
     }
 
 @router.post("/purge-replays")
 def purge_all_replays(db: Session = Depends(get_db)):
+    detector_manager.stop()
     root = Path(UPLOAD_DIR).resolve()
     deleted_files = 0
     reset_count = 0
@@ -226,6 +231,7 @@ def purge_all_replays(db: Session = Depends(get_db)):
         original = getattr(cam, "original_stream_url", None)
         cam.stream_url = original or pilot_map.get(cam.camera_code, {}).get("stream_url")
         cam.recording_time = None
+        cam.replay_run_id = None
         cam.last_measurement_time = None
         cam.current_status = "initializing" if cam.stream_url else "unavailable"
         clear_frame(cam.id)
@@ -251,16 +257,17 @@ def get_camera_current_status(
     is_pilot = bool(cam.camera_code and cam.camera_code in pilot_map)
     is_default = bool(is_pilot and pilot_map[cam.camera_code].get("is_default", False))
 
-    latest_meas = (
-        db.query(TrafficMeasurementModel)
-        .filter(TrafficMeasurementModel.camera_id == cam_id)
-        .order_by(TrafficMeasurementModel.id.desc())
-        .first()
+    replay = is_replay_source(cam)
+    latest_query = db.query(TrafficMeasurementModel).filter(
+        TrafficMeasurementModel.camera_id == cam_id,
+        TrafficMeasurementModel.is_replay == replay,
     )
+    if replay:
+        latest_query = latest_query.filter(TrafficMeasurementModel.replay_run_id == cam.replay_run_id)
+    latest_meas = latest_query.order_by(TrafficMeasurementModel.id.desc()).first()
 
     now = datetime.now(timezone.utc)
     seconds_since = (now - utc_time(latest_meas.timestamp)).total_seconds() if latest_meas and latest_meas.timestamp else None
-    replay = is_replay_source(cam)
     same_mode = bool(latest_meas and latest_meas.is_replay == replay)
     if not same_mode:
         seconds_since = None
@@ -303,6 +310,7 @@ def get_camera_current_status(
         seconds_since_update=seconds_since,
         has_augmented_stream=has_active,
         is_replay=replay, recording_time=utc_time(cam.recording_time) if cam.recording_time else None, calibrated=calibration_valid(cam),
+        replay_run_id=cam.replay_run_id if replay else None,
         no_measurement_reason=reason,
         failover_candidates=fallback_cams
     )

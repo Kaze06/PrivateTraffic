@@ -15,6 +15,7 @@ import threading
 import queue
 import json
 import logging
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -74,6 +75,7 @@ class MonotonicPacedReader:
         self.receipt_time = receipt_time and not self.is_replay
         self.running = True
         self.ended = False
+        self.failure_reason = None
         self.frame_queue = queue.Queue(maxsize=180)
         self.thread = threading.Thread(target=self._capture_thread, daemon=True)
         self.thread.start()
@@ -87,9 +89,14 @@ class MonotonicPacedReader:
         fail_count = 0
         pace_start = time.monotonic()
         previous_position = None
+        fps = cap.get(cv2.CAP_PROP_FPS) if self.is_local_file else 0
         try:
             while self.running:
                 if not cap.isOpened() or fail_count >= 10:
+                    if self.is_replay:
+                        self.failure_reason = "replay_open_failed"
+                        self.ended = True
+                        break
                     cap.release()
                     time.sleep(0.5)
                     if not self.running:
@@ -105,6 +112,8 @@ class MonotonicPacedReader:
                     ret, frame = False, None
                 if not ret or frame is None:
                     if self.is_replay:
+                        if sequence == 0:
+                            self.failure_reason = "replay_decode_failed"
                         self.ended = True
                         break
                     fail_count += 1
@@ -116,13 +125,19 @@ class MonotonicPacedReader:
                     frame = cv2.resize(frame, (NATIVE_WIDTH, NATIVE_HEIGHT), interpolation=cv2.INTER_LINEAR)
                 sequence += 1
                 position = cap.get(cv2.CAP_PROP_POS_MSEC)
+                if self.is_local_file and math.isfinite(fps) and fps > 0 and (
+                    not math.isfinite(position) or position < 0
+                    or (previous_position is not None and position <= previous_position)
+                ):
+                    # Local decoders can omit POS_MSEC even while frame indices advance.
+                    position = (sequence - 1) * 1000 / fps
                 observed = None
                 reason = None
                 try:
                     if self.is_replay:
                         if self.recording_time is None:
                             reason = "replay_recording_time_unavailable"
-                        elif position < 0 or (previous_position is not None and position <= previous_position):
+                        elif not math.isfinite(position) or position < 0 or (previous_position is not None and position <= previous_position):
                             reason = "replay_media_timestamp_not_increasing"
                         else:
                             observed = self.recording_time + timedelta(milliseconds=position)
@@ -138,7 +153,7 @@ class MonotonicPacedReader:
                         reason = "live_capture_timestamp_unavailable"
                 except Exception:
                     reason = "source_timestamp_unavailable"
-                basis = "system_received" if self.receipt_time else "source_observation"
+                basis = "source_observation" if self.is_replay else ("system_received" if self.receipt_time else "source_observation")
                 packet = SourceFrame(frame, observed, sequence, self.is_replay, reason, basis)
                 while self.running:
                     try:
@@ -369,18 +384,22 @@ def configure_cli_replay(source, recording_time, camera, session):
 
 
 class ObservationProcessor:
-    def __init__(self, camera_id, detector, session, timestamp_basis="source_observation"):
+    def __init__(self, camera_id, detector, session, timestamp_basis="source_observation", replay_run_id=None):
         self.camera_id, self.detector, self.session = camera_id, detector, session
         self.timestamp_basis = timestamp_basis
+        self.replay_run_id = replay_run_id
         self.window = ReceiptTimeWindow() if timestamp_basis == "system_received" else SourceWindow()
         self.last_sequence = None
         self.last_invalid = None
         self.last_invalid_at = 0
+        self.completed_windows = 0
 
     def submit(self, payload, replay):
         payload.update(camera_id=self.camera_id, is_replay=replay,
                        source_status="replay_not_live" if replay else "live",
                        timestamp_basis=("source_observation" if replay else self.timestamp_basis))
+        if replay and self.replay_run_id is not None:
+            payload["replay_run_id"] = self.replay_run_id
         response = self.session.post(f"{API_BASE_URL}/api/measurements", json=payload, timeout=5)
         response.raise_for_status()
 
@@ -426,6 +445,7 @@ class ObservationProcessor:
         self.last_invalid = None
         if result:
             self.submit(result, packet.is_replay)
+            self.completed_windows += 1
 
 
 def main():
@@ -487,7 +507,7 @@ def main():
                     source, local = resolve_stream_url(args.source or info.get("stream_url"))
                     replay = bool(args.replay or local or info.get("is_replay") or (args.source or info.get("stream_url", "")).startswith("/uploads/"))
                     recording = args.recording_time or info.get("recording_time")
-                    new_signature = (active_id, source, replay, recording)
+                    new_signature = (active_id, source, replay, recording, info.get("replay_run_id"))
                     if new_signature != signature:
                         if reader:
                             reader.stop()
@@ -502,7 +522,7 @@ def main():
                                 time.sleep(0.01)
                         detector.reset()
                         processor = ObservationProcessor(camera_id, detector, session,
-                            "system_received" if receipt_time else "source_observation")
+                            "system_received" if receipt_time else "source_observation", info.get("replay_run_id"))
                         signature = new_signature
                         last_packet_at = time.monotonic()
                         next_frame_time = time.monotonic()
@@ -515,8 +535,25 @@ def main():
                 if packet is not None:
                     last_packet_at = time.monotonic()
                     processor.process(packet)
-                elif reader.ended or time.monotonic() - last_packet_at > (35 if isinstance(reader, HLSSegmentReader) else 2):
-                    processor.invalid("replay_ended" if reader.ended else "source_frames_unavailable", reader.is_replay)
+                elif reader.ended and reader.is_replay:
+                    if not args.source:
+                        selected_id = get_active_focus_camera_id(session) or camera_id
+                        selected = get_camera_status(selected_id, session)
+                        if selected_id != camera_id or (
+                            selected and selected.get("replay_run_id") != processor.replay_run_id
+                        ):
+                            next_focus_check = 0
+                            continue
+                    failure = getattr(reader, "failure_reason", None)
+                    if failure:
+                        processor.invalid(failure, True)
+                        raise RuntimeError(failure)
+                    if not processor.completed_windows:
+                        processor.invalid("replay_ended", True)
+                    logger.info("Replay completed with %s full measurement windows", processor.completed_windows)
+                    break
+                elif time.monotonic() - last_packet_at > (35 if isinstance(reader, HLSSegmentReader) else 2):
+                    processor.invalid("source_frames_unavailable", reader.is_replay)
             except requests.RequestException:
                 logger.exception("Measurement submission failed")
                 processor.window.reset()
