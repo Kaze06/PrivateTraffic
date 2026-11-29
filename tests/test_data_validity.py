@@ -165,7 +165,7 @@ def test_inference_failure_and_missing_model_are_not_zero_vehicles():
         raise RuntimeError("fixture inference failure")
     with pytest.raises(InferenceUnavailable, match="inference_failed"):
         predict_vehicles(SimpleNamespace(predict=fail), object(), 0.3)
-    assert predict_vehicles(SimpleNamespace(predict=lambda *a, **kw: Detections([])), object(), 0.3).class_id == []
+    assert len(predict_vehicles(SimpleNamespace(predict=lambda *a, **kw: Detections([])), object(), 0.3)) == 0
 
 
 def test_empty_reader_never_reuses_last_frame():
