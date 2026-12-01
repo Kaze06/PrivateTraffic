@@ -171,6 +171,7 @@ def test_inference_failure_and_missing_model_are_not_zero_vehicles():
 def test_empty_reader_never_reuses_last_frame():
     reader = worker.MonotonicPacedReader.__new__(worker.MonotonicPacedReader)
     reader.frame_queue = queue.Queue()
+    reader.receipt_time = False
     reader.last_frame = object()
     assert reader.get_paced_frame() is None
     packet = worker.SourceFrame(object(), None, 1, False)

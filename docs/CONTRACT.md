@@ -69,9 +69,13 @@ preserves valid custom calibrations; explicitly apply each selected camera with
 to replace an existing provisional calibration. This does not rewrite historical measurements.
 
 Receipt-time OpenCV reads are paced at reported FPS clamped to 5-30 (15 when
-unknown). No burst catch-up follows a read stall. A full receipt queue applies
-backpressure instead of dropping old frames. Slow inference may increase delay;
-receipt timestamps still do not establish the source's original observation time.
+unknown). No burst catch-up follows a read stall. Receipt-time capture samples
+at 5 fps by default (`LIVE_SAMPLE_FPS`, positive and at most 30). Capture keeps
+reading intervening source frames at source pace. Only eight sampled frames are
+buffered; a full buffer replaces its oldest frame, and inference takes the newest
+available sample after a stall. Slow inference reduces the processed sample rate
+rather than stopping the worker. Samples older than 60 seconds are discarded.
+Receipt timestamps still do not establish the source's original observation time.
 Tracks require three hits before publishing a positive ID. Live receipt mode
 uses box-size distance gates and bounded velocity prediction for matching.
 Replay retains its source-time reader and 60-second counting window, while the
@@ -80,4 +84,4 @@ The three-second snapshot gathers confirmed seed IDs; the following 30-second
 warm-up caps the initial normalization multiplier at two. This is not a guarantee
 against ID switches or a measured accuracy result.
 
-Receipt queue saturation lasting two seconds without falling below half capacity fails closed with `live_inference_backpressure`: the worker posts an invalid measurement, clears its frame and exits. Restart detection after resolving throughput limits; do not silently accumulate upstream delay.
+Live queue saturation no longer sets a fatal failure or exits detection. Replay keeps its 180-frame FIFO, source-time pacing, EOF draining and 60-second windows; it does not use live sampling or newest-frame replacement. Sampling may miss brief vehicle appearances; counting accuracy still needs same-window comparison.

@@ -66,7 +66,8 @@ class SourceFrame:
 
 class MonotonicPacedReader:
     def __init__(self, stream_url, is_local_file=False, *, is_replay=False,
-                 recording_time=None, timestamp_adapter=None, receipt_time=False):
+                 recording_time=None, timestamp_adapter=None, receipt_time=False,
+                 live_sample_fps=None):
         self.stream_url = stream_url
         self.is_local_file = is_local_file
         self.is_replay = is_replay or is_local_file
@@ -77,7 +78,11 @@ class MonotonicPacedReader:
         self.running = True
         self.ended = False
         self.failure_reason = None
-        self.frame_queue = queue.Queue(maxsize=180)
+        self.live_sample_fps = float(live_sample_fps if live_sample_fps is not None
+                                     else os.getenv("LIVE_SAMPLE_FPS", "5")) if self.receipt_time else 5.0
+        if not math.isfinite(self.live_sample_fps) or not 0 < self.live_sample_fps <= 30:
+            raise ValueError("LIVE_SAMPLE_FPS must be between 0 (exclusive) and 30")
+        self.frame_queue = queue.Queue(maxsize=8 if self.receipt_time else 180)
         self.thread = threading.Thread(target=self._capture_thread, daemon=True)
         self.thread.start()
 
@@ -95,7 +100,7 @@ class MonotonicPacedReader:
         previous_position = None
         last_receipt_time = None
         last_paced_at = None
-        saturated_since = None
+        last_sample_at = None
         fps = cap.get(cv2.CAP_PROP_FPS) if self.is_local_file else 0
         try:
             while self.running:
@@ -172,25 +177,22 @@ class MonotonicPacedReader:
                         reason = "live_capture_timestamp_unavailable"
                 except Exception:
                     reason = "source_timestamp_unavailable"
+                if self.receipt_time:
+                    # Read every source frame at source pace, but infer uniformly sampled frames.
+                    if last_sample_at is not None and last_paced_at - last_sample_at < 1.0 / self.live_sample_fps - 1e-9:
+                        continue
+                    last_sample_at = last_paced_at
                 basis = "source_observation" if self.is_replay else ("system_received" if self.receipt_time else "source_observation")
                 packet = SourceFrame(frame, observed, sequence, self.is_replay, reason, basis)
                 while self.running:
-                    if self.receipt_time:
-                        if self.frame_queue.qsize() < self.frame_queue.maxsize // 2:
-                            saturated_since = None
-                        elif self.frame_queue.full() and saturated_since is None:
-                            saturated_since = time.monotonic()
-                        if saturated_since is not None and time.monotonic() - saturated_since >= 2:
-                            self.failure_reason = "live_inference_backpressure"
-                            self.running = False
-                            break
                     try:
-                        self.frame_queue.put(packet, timeout=0.1)
+                        if self.receipt_time:
+                            self.frame_queue.put_nowait(packet)
+                        else:
+                            self.frame_queue.put(packet, timeout=0.1)
                         break
                     except queue.Full:
-                        if self.receipt_time and saturated_since is None:
-                            saturated_since = time.monotonic()
-                        if not self.is_replay and not self.receipt_time:
+                        if not self.is_replay:
                             try:
                                 self.frame_queue.get_nowait()
                             except queue.Empty:
@@ -200,7 +202,17 @@ class MonotonicPacedReader:
 
     def get_paced_frame(self):
         try:
-            return self.frame_queue.get(timeout=FRAME_INTERVAL)
+            packet = self.frame_queue.get(timeout=FRAME_INTERVAL)
+            if self.receipt_time:
+                # After an inference stall, resume at the newest sampled image.
+                for _ in range(self.frame_queue.maxsize):
+                    try:
+                        packet = self.frame_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                if packet.observed_at is not None and (datetime.now(timezone.utc) - packet.observed_at).total_seconds() > 60:
+                    return None
+            return packet
         except queue.Empty:
             return None
 
@@ -625,9 +637,6 @@ def main():
                 continue
             packet = reader.get_paced_frame()
             try:
-                if not reader.is_replay and getattr(reader, "failure_reason", None):
-                    processor.invalid(reader.failure_reason, False)
-                    raise RuntimeError(reader.failure_reason)
                 if packet is not None:
                     last_packet_at = time.monotonic()
                     processor.process(packet)
