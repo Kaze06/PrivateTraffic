@@ -113,13 +113,13 @@ def test_receipt_measurements_keep_basis_and_trigger_page_alert():
                 "camera_id": "test", "timestamp": source_time.isoformat(),
                 "vehicle_count": 30, "flow_per_minute": 30,
             })
-            assert switched.status_code == 201 and not switched.json()["alert_triggered"]
+            assert switched.status_code == 201 and switched.json()["alert_triggered"]
             assert len(client.get("/api/alerts/events", params={
                 "camera_id": "test", "session_id": session_id,
-            }).json()) == 1
+            }).json()) == 2
             with factory() as db:
                 assert db.query(TrafficMeasurementModel).count() == 3
-                assert db.query(AlertEventModel).count() == 1
+                assert db.query(AlertEventModel).count() == 2
     engine.dispose()
 
 

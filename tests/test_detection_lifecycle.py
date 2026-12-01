@@ -36,7 +36,7 @@ class FakeProcess:
         self.returncode = -9
 
 
-def test_manager_reuses_same_camera_but_restarts_when_camera_changes(monkeypatch):
+def test_manager_reuses_same_camera_and_warm_process_across_switches(monkeypatch):
     manager = DetectorManager()
     process = FakeProcess()
     calls = []
@@ -55,13 +55,15 @@ def test_manager_reuses_same_camera_but_restarts_when_camera_changes(monkeypatch
     assert first == {"state": "starting", "camera_id": "camera-a"}
     assert repeated == first
     assert second == {"state": "starting", "camera_id": "camera-b"}
-    assert len(calls) == 2
-    assert process.terminated
+    assert len(calls) == 1
+    assert not process.terminated
     assert calls[0][0][-1] == "--receipt-time"
     assert calls[0][1]["env"]["API_BASE_URL"] == "http://127.0.0.1:8002"
     assert Path(calls[0][1]["env"]["FRAME_DIR"]) == video_stream.SHM_DIR
     monkeypatch.setattr("app.detector_manager.frame_metadata", lambda camera_id: {"usable": True})
     assert manager.status("camera-b")["state"] == "running"
+    assert manager.pause() == {"state": "idle", "camera_id": None}
+    assert not process.terminated
     assert manager.stop() == {"state": "idle", "camera_id": None}
     assert process.terminated
 

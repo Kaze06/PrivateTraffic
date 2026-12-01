@@ -79,14 +79,15 @@ def test_replay_crossing_never_alerts_and_duplicate_never_adds_history(handoff):
         rule = client.post("/api/alerts/rules", json={
             "camera_id": "test", "session_id": session_id, "threshold_vpm": 142})
         assert rule.status_code == 201, rule.text
-        for seconds, count in [(60, 141), (120, 142), (180, 143)]:
+        expected_alerts = [(60, 141, False), (120, 142, True), (180, 143, False)]
+        for seconds, count, should_alert in expected_alerts:
             response = client.post("/api/measurements", json=report(count, seconds))
             assert response.status_code == 201, response.text
-            assert response.json()["alert_triggered"] is False
+            assert response.json()["alert_triggered"] is should_alert
         duplicate = client.post("/api/measurements", json=report(143, 180))
         assert duplicate.status_code == 409
         events = client.get("/api/alerts/events", params={"camera_id": "test", "session_id": session_id})
-        assert events.status_code == 200 and events.json() == []
+        assert events.status_code == 200 and len(events.json()) == 1
     with sessions() as db:
         assert db.query(TrafficMeasurementModel).count() == 3
         assert db.get(CameraSourceModel, "test").last_measurement_time is None

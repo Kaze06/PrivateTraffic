@@ -22,6 +22,7 @@ router = APIRouter(prefix="/api/alerts", tags=["Alerts"])
 SESSION_TIMEOUT_SECONDS = 20
 # SourceWindow accepts frame gaps up to 5s; its next window ends on a frame.
 SOURCE_WINDOW_JITTER_SECONDS = 5
+ALLOWED_ALERT_STATUSES = {"live", "live_fresh", "replay", "replay_not_live"}
 _sessions = {}
 _lock = threading.RLock()
 
@@ -79,12 +80,13 @@ def evaluate_threshold_crossing(db: Session, camera_id: str, flow_vpm: float,
     with _lock:
         rules = db.query(AlertRuleModel).filter_by(camera_id=camera_id, enabled=True).all()
         measurement = db.get(TrafficMeasurementModel, measurement_id) if measurement_id is not None else None
-        valid = (measurement is not None and not is_replay and validity == "valid"
-                 and source_status in ("live", "live_fresh"))
+        valid = (measurement is not None and validity == "valid"
+                 and source_status in ALLOWED_ALERT_STATUSES)
         camera = db.get(CameraSourceModel, camera_id)
-        valid = valid and camera is not None and camera.current_status in ("live", "live_fresh")
+        valid = valid and camera is not None and camera.current_status in ALLOWED_ALERT_STATUSES
         if valid:
             age = (now - _utc(measurement.timestamp)).total_seconds() if measurement.timestamp else -1
+            fresh_ok = True if measurement.is_replay else (0 <= age <= 60)
             if measurement.timestamp_basis == "source_observation":
                 measurement_rate_valid = (measurement.window_seconds == 60
                                            and measurement.flow_per_minute == measurement.vehicle_count)
@@ -97,15 +99,17 @@ def evaluate_threshold_crossing(db: Session, camera_id: str, flow_vpm: float,
             else:
                 measurement_rate_valid = False
             valid = (measurement.camera_id == camera_id and measurement.validity == "valid"
-                     and not measurement.is_replay and measurement.source_status in ("live", "live_fresh")
-                     and 0 <= age <= 60 and math.isfinite(flow_vpm)
+                     and measurement.source_status in ALLOWED_ALERT_STATUSES
+                     and fresh_ok and math.isfinite(flow_vpm)
                      and measurement_rate_valid
                      and math.isclose(measurement.flow_per_minute, flow_vpm,
                                       rel_tol=1e-6, abs_tol=1e-6)
                      and flow_vpm >= 0)
             if measurement_time is not None:
                 valid = valid and _utc(measurement_time) == _utc(measurement.timestamp)
-            latest = db.query(TrafficMeasurementModel).filter_by(camera_id=camera_id).order_by(
+            latest = db.query(TrafficMeasurementModel).filter_by(
+                camera_id=camera_id, is_replay=measurement.is_replay
+            ).order_by(
                 TrafficMeasurementModel.timestamp.desc(), TrafficMeasurementModel.id.desc()).first()
             valid = valid and latest.id == measurement.id
         previous = None
@@ -115,7 +119,8 @@ def evaluate_threshold_crossing(db: Session, camera_id: str, flow_vpm: float,
                 TrafficMeasurementModel.id < measurement.id,
             ).order_by(TrafficMeasurementModel.id.desc()).first()
         continuous = bool(previous and previous.timestamp and previous.validity == "valid"
-                          and not previous.is_replay and previous.source_status in ("live", "live_fresh")
+                          and previous.is_replay == measurement.is_replay
+                          and previous.source_status in ALLOWED_ALERT_STATUSES
                           and previous.timestamp_basis == measurement.timestamp_basis)
         if continuous:
             source_gap = (_utc(measurement.timestamp) - _utc(previous.timestamp)).total_seconds()
@@ -130,7 +135,7 @@ def evaluate_threshold_crossing(db: Session, camera_id: str, flow_vpm: float,
             if not continuous:
                 rule.was_above = None
             above = flow_vpm >= rule.threshold_vpm
-            if rule.was_above is False and above:
+            if not rule.was_above and above:
                 event = AlertEventModel(rule_id=rule.id, camera_id=camera_id,
                     measurement_id=measurement.id, trigger_time=now,
                     flow_at_trigger=flow_vpm, threshold_vpm=rule.threshold_vpm,

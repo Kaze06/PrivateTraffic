@@ -48,7 +48,10 @@ def frame_metadata(camera_id):
 def clear_frame(camera_id):
     path = get_shm_frame_path(camera_id)
     for target in (path, path.with_suffix(".json")):
-        target.unlink(missing_ok=True)
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class VideoStreamManager:

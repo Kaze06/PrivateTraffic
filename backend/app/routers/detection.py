@@ -40,6 +40,12 @@ def start_detection(payload: DetectionStartRequest, request: Request, db: Sessio
             camera.replay_run_id = uuid.uuid4().hex
             db.commit()
 
+    prev_camera_id = detector_manager.active_camera_id()
+    if prev_camera_id and prev_camera_id != camera.id:
+        prev_camera = db.query(CameraSourceModel).filter_by(id=prev_camera_id).first()
+        if prev_camera is not None and is_replay_source(prev_camera):
+            detector_manager.stop()
+
     set_active_focus({"camera_id": camera.id})
     api_base_url = str(request.base_url).rstrip("/")
     return detector_manager.start(camera.id, api_base_url)
@@ -52,4 +58,4 @@ def get_detection_status(camera_id: str):
 
 @router.post("/stop")
 def stop_detection():
-    return detector_manager.stop()
+    return detector_manager.pause()

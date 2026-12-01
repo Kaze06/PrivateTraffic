@@ -112,7 +112,7 @@ def test_old_replay_does_not_borrow_live_measurement_and_live_recovers(api, monk
     assert client.get("/api/cameras/test/status").json()["status"] == "live"
 
 
-@pytest.mark.parametrize("recording", [None, "2020-01-01T00:00:00", "2099-01-01T00:00:00Z"])
+@pytest.mark.parametrize("recording", ["2020-01-01T00:00:00", "2099-01-01T00:00:00Z"])
 def test_upload_requires_real_aware_recording_time(api, monkeypatch, tmp_path, recording):
     client, sessions, _ = attach_cameras(api, monkeypatch, tmp_path)
     with sessions() as db:

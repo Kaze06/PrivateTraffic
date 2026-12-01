@@ -26,9 +26,9 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", (
     "reconnect;1|"
     "reconnect_at_eof;1|"
     "reconnect_streamed;1|"
-    "reconnect_delay_max;1|"
-    "rw_timeout;1000000|"
-    "stimeout;1000000|"
+    "reconnect_delay_max;3|"
+    "rw_timeout;10000000|"
+    "stimeout;10000000|"
     "http_persistent;1|"
     "user_agent;Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 ))
@@ -73,6 +73,7 @@ class MonotonicPacedReader:
         self.recording_time = parse_source_time(recording_time) if recording_time else None
         self.timestamp_adapter = timestamp_adapter
         self.receipt_time = receipt_time and not self.is_replay
+        self.target_fps = 15.0 if not self.is_replay else TARGET_FPS
         self.running = True
         self.ended = False
         self.failure_reason = None
@@ -84,11 +85,15 @@ class MonotonicPacedReader:
         import cv2
         cap = cv2.VideoCapture(self.stream_url)
         if not self.is_replay:
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
+            raw_fps = cap.get(cv2.CAP_PROP_FPS)
+            if math.isfinite(raw_fps) and 5.0 <= raw_fps <= 30.0:
+                self.target_fps = float(raw_fps)
         sequence = 0
         fail_count = 0
         pace_start = time.monotonic()
         previous_position = None
+        last_receipt_time = None
         fps = cap.get(cv2.CAP_PROP_FPS) if self.is_local_file else 0
         try:
             while self.running:
@@ -103,7 +108,10 @@ class MonotonicPacedReader:
                         break
                     cap = cv2.VideoCapture(self.stream_url)
                     if not self.is_replay:
-                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
+                        raw_fps = cap.get(cv2.CAP_PROP_FPS)
+                        if math.isfinite(raw_fps) and 5.0 <= raw_fps <= 30.0:
+                            self.target_fps = float(raw_fps)
                     fail_count = 0
                     continue
                 try:
@@ -147,6 +155,9 @@ class MonotonicPacedReader:
                             time.sleep(delay)
                     elif self.receipt_time:
                         observed = datetime.now(timezone.utc)
+                        if last_receipt_time is not None and observed <= last_receipt_time:
+                            observed = last_receipt_time + timedelta(microseconds=1)
+                        last_receipt_time = observed
                     elif self.timestamp_adapter:
                         observed = parse_source_time(self.timestamp_adapter(self.stream_url, sequence, position))
                     else:
@@ -319,11 +330,20 @@ def write_shm_frame(camera_id, image, packet):
         return
     path = get_shm_frame_path(camera_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(encoded.tobytes())
+    payload = encoded.tobytes()
     meta = path.with_suffix(".json")
-    meta.write_text(json.dumps({"usable": True, "observed_at": packet.observed_at.isoformat(),
-                                    "is_replay": packet.is_replay, "written_at": time.time(),
-                                    "sequence": f"{packet.observed_at.isoformat()}:{packet.sequence}"}))
+    meta_payload = json.dumps({"usable": True, "observed_at": packet.observed_at.isoformat(),
+                               "is_replay": packet.is_replay, "written_at": time.time(),
+                               "sequence": f"{packet.observed_at.isoformat()}:{packet.sequence}"})
+    for attempt in range(3):
+        try:
+            path.write_bytes(payload)
+            meta.write_text(meta_payload)
+            return
+        except PermissionError:
+            if attempt < 2:
+                time.sleep(0.005)
+    logger.warning("Skipping frame write for %s due to Windows file lock", camera_id)
 
 
 def get_camera_status(camera_id, session):
@@ -342,6 +362,27 @@ def get_active_focus_camera_id(session):
         return response.json().get("active_camera_id") if response.status_code == 200 else None
     except requests.RequestException:
         return None
+
+
+_DEFAULT_ACTIVE_FOCUS_FN = get_active_focus_camera_id
+
+
+def get_focus_state(session):
+    import requests
+    if get_active_focus_camera_id is not _DEFAULT_ACTIVE_FOCUS_FN:
+        return get_active_focus_camera_id(session), None, False
+    try:
+        response = session.get(f"{API_BASE_URL}/api/cameras/active-focus", timeout=2)
+        if response.status_code != 200:
+            return None, None, False
+        data = response.json()
+        return (
+            data.get("active_camera_id"),
+            data.get("detection_camera_id"),
+            bool(data.get("managed", False)),
+        )
+    except requests.RequestException:
+        return None, None, False
 
 
 def get_default_camera(session):
@@ -482,6 +523,12 @@ def main():
             args.source = configure_cli_replay(args.source, args.recording_time, camera, session)
             registered_replay = (args.source, parse_source_time(args.recording_time))
     detector = VehicleDetector()
+    try:
+        import numpy as np
+        detector.process_frame(np.zeros((NATIVE_HEIGHT, NATIVE_WIDTH, 3), dtype=np.uint8))
+        detector.reset()
+    except Exception:
+        pass
     reader = None
     signature = None
     processor = None
@@ -492,8 +539,22 @@ def main():
         while True:
             now = time.monotonic()
             if now >= next_focus_check:
-                next_focus_check = now + 2
-                active_id = (get_active_focus_camera_id(session) or camera_id) if not args.source else camera_id
+                next_focus_check = now + (0.2 if reader is None else 0.5)
+                if not args.source:
+                    focus_id, detection_id, managed = get_focus_state(session)
+                    if managed and detection_id is None:
+                        if reader is not None:
+                            reader.stop()
+                            clear_frame(camera_id)
+                            reader = None
+                            signature = None
+                            processor = None
+                        time.sleep(0.05)
+                        next_frame_time = time.monotonic()
+                        continue
+                    active_id = (detection_id if managed else focus_id) or camera_id
+                else:
+                    active_id = camera_id
                 info = get_camera_status(active_id, session)
                 if info:
                     if registered_replay and (
@@ -516,8 +577,8 @@ def main():
                         receipt_time = args.receipt_time and not replay
                         reader = create_source_reader(source, local, replay, recording, adapter, args.hls_pdt, receipt_time)
                         if not replay and not isinstance(reader, HLSSegmentReader):
-                            for _ in range(60):
-                                if reader.frame_queue.qsize() >= 25:
+                            for _ in range(30):
+                                if reader.frame_queue.qsize() >= 8:
                                     break
                                 time.sleep(0.01)
                         detector.reset()
@@ -527,7 +588,7 @@ def main():
                         last_packet_at = time.monotonic()
                         next_frame_time = time.monotonic()
             if reader is None:
-                time.sleep(0.1)
+                time.sleep(0.05)
                 next_frame_time = time.monotonic()
                 continue
             packet = reader.get_paced_frame()
@@ -552,13 +613,22 @@ def main():
                         processor.invalid("replay_ended", True)
                     logger.info("Replay completed with %s full measurement windows", processor.completed_windows)
                     break
-                elif time.monotonic() - last_packet_at > (35 if isinstance(reader, HLSSegmentReader) else 2):
+                elif time.monotonic() - last_packet_at > (35 if isinstance(reader, HLSSegmentReader) else (15 if not reader.is_replay else 5)):
                     processor.invalid("source_frames_unavailable", reader.is_replay)
             except requests.RequestException:
                 logger.exception("Measurement submission failed")
                 processor.window.reset()
 
-            next_frame_time += FRAME_INTERVAL
+            if not reader.is_replay and not isinstance(reader, HLSSegmentReader):
+                interval = 1.0 / getattr(reader, "target_fps", 15.0)
+                qsize = reader.frame_queue.qsize()
+                if qsize < 5:
+                    interval *= 1.15
+                elif qsize > 60:
+                    interval *= 0.85
+            else:
+                interval = FRAME_INTERVAL
+            next_frame_time += interval
             sleep_time = next_frame_time - time.monotonic()
             if sleep_time > 0:
                 time.sleep(sleep_time)

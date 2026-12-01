@@ -44,7 +44,7 @@ def test_upload_stops_the_old_managed_worker_before_replacing_camera_source(api,
             "camera_code": "TEST", "recording_time": "2020-01-01T00:00:00Z",
         }, files={"video_file": ("clip.mp4", b"isolated upload fixture")})
         assert response.status_code == 200
-        assert process.terminated
+        assert manager.active_camera_id() is None
         assert manager.status()["state"] == "idle"
         with sessions() as db:
             camera = db.get(CameraSourceModel, "test")

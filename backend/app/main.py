@@ -13,6 +13,7 @@ from app.camera_service import initialize_camera_database
 from app.health_monitor import start_staleness_monitor
 from app.routers import cameras, measurements, alerts, detection
 from app.detector_manager import detector_manager
+from app.video_stream import configure_worker_frame_dir
 
 class QuietPollingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
@@ -26,6 +27,7 @@ logging.getLogger("uvicorn.access").addFilter(QuietPollingFilter())
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_worker_frame_dir()
     initialize_schema()
     db = SessionLocal()
     initialize_camera_database(db)

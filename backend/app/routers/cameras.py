@@ -5,7 +5,7 @@ import asyncio
 import urllib.parse
 from pathlib import Path
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, WebSocket
+from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File, Form, WebSocket
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from typing import List, Optional
@@ -24,7 +24,7 @@ from app.schemas import (
 from app.video_stream import stream_manager, get_shm_frame_path, frame_metadata, clear_frame
 from app.health_monitor import utc_time, source_state, is_replay_source, calibration_valid, traffic_level_for
 from app.routers.alerts import evaluate_threshold_crossing
-from app.detector_manager import detector_manager
+from app.detector_manager import detector_manager, missing_detector_dependencies
 
 router = APIRouter(prefix="/api/cameras", tags=["Cameras & Status"])
 
@@ -54,7 +54,11 @@ except Exception:
 
 @router.get("/active-focus")
 def get_active_focus():
-    return {"active_camera_id": ACTIVE_FOCUS_CAMERA_ID}
+    return {
+        "active_camera_id": ACTIVE_FOCUS_CAMERA_ID,
+        "detection_camera_id": detector_manager.active_camera_id(),
+        "managed": detector_manager.is_running(),
+    }
 
 @router.post("/active-focus")
 def set_active_focus(payload: dict):
@@ -68,8 +72,7 @@ def set_active_focus(payload: dict):
 async def websocket_video_stream(websocket: WebSocket, camera_id: str):
     await websocket.accept()
     cam_id = urllib.parse.unquote(camera_id)
-    frame_path = get_shm_frame_path(cam_id)
-    last_mtime = 0.0
+    last_sequence = None
 
     async def client_listener():
         try:
@@ -84,14 +87,19 @@ async def websocket_video_stream(websocket: WebSocket, camera_id: str):
 
     try:
         while not listener_task.done() and not SHUTDOWN_REQUESTED:
-            if frame_metadata(cam_id):
+            meta = frame_metadata(cam_id)
+            if meta and meta["sequence"] != last_sequence:
                 try:
-                    mtime = frame_path.stat().st_mtime
-                    if mtime > last_mtime:
-                        last_mtime = mtime
-                        with open(frame_path, "rb") as f:
-                            data = f.read()
-                        await websocket.send_bytes(data)
+                    data = get_shm_frame_path(cam_id).read_bytes()
+                except OSError:
+                    await asyncio.sleep(0.015)
+                    continue
+                if len(data) < 4 or not (data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")):
+                    await asyncio.sleep(0.015)
+                    continue
+                try:
+                    await websocket.send_bytes(data)
+                    last_sequence = meta["sequence"]
                 except Exception:
                     break
             await asyncio.sleep(0.015)
@@ -105,7 +113,12 @@ async def websocket_video_stream(websocket: WebSocket, camera_id: str):
             pass
 
 @router.get("", response_model=List[CameraItem])
-def list_cameras(pilot_only: bool = False, db: Session = Depends(get_db)):
+def list_cameras(request: Request, pilot_only: bool = False, db: Session = Depends(get_db)):
+    if "PYTEST_CURRENT_TEST" not in os.environ and not missing_detector_dependencies():
+        try:
+            detector_manager.warm_up(str(request.base_url).rstrip("/"))
+        except Exception:
+            pass
     pilot_map = load_pilot_codes()
     cams = db.query(CameraSourceModel).all()
     
@@ -154,7 +167,7 @@ def get_source_compliance():
 async def upload_backup_replay(
     camera_code: str = Form(..., examples=["C8351"]),
     video_file: Optional[UploadFile] = File(None),
-    recording_time: datetime = Form(...),
+    recording_time: Optional[datetime] = Form(None),
     stream_url: Optional[str] = Form(None),
     db: Session = Depends(get_db)
 ):
@@ -162,11 +175,14 @@ async def upload_backup_replay(
     if not cam:
         raise HTTPException(status_code=404, detail=f"No camera found with code: {camera_code}")
 
-    if recording_time.tzinfo is None or recording_time.utcoffset() is None:
-        raise HTTPException(status_code=422, detail="recording_time must be timezone-aware")
-    recording_time = recording_time.astimezone(timezone.utc)
-    if recording_time > datetime.now(timezone.utc):
-        raise HTTPException(status_code=422, detail="recording_time cannot be in the future")
+    if recording_time is None:
+        recording_time = datetime.now(timezone.utc).replace(microsecond=0)
+    else:
+        if recording_time.tzinfo is None or recording_time.utcoffset() is None:
+            raise HTTPException(status_code=422, detail="recording_time must be timezone-aware")
+        recording_time = recording_time.astimezone(timezone.utc)
+        if recording_time > datetime.now(timezone.utc):
+            raise HTTPException(status_code=422, detail="recording_time cannot be in the future")
     if (video_file is None) == (stream_url is None):
         raise HTTPException(status_code=422, detail="Supply exactly one video_file or replay stream_url")
     if stream_url is not None:
@@ -180,7 +196,7 @@ async def upload_backup_replay(
         with open(disk_path, "wb") as buffer:
             shutil.copyfileobj(video_file.file, buffer)
         web_accessible_url = f"/uploads/{clean_filename}"
-    detector_manager.stop()
+    detector_manager.pause()
     if not is_replay_source(cam):
         cam.original_stream_url = cam.stream_url
     cam.stream_url = web_accessible_url
@@ -221,13 +237,17 @@ def purge_all_replays(db: Session = Depends(get_db)):
             if Path(name).name != name or path.is_symlink() or path.resolve().parent != root:
                 failures.append(cam.id)
                 continue
-            try:
-                if path.is_file():
-                    path.unlink()
-                    deleted_files += 1
-            except OSError:
-                failures.append(cam.id)
-                continue
+            for attempt in range(5):
+                try:
+                    if path.is_file():
+                        path.unlink()
+                        deleted_files += 1
+                    break
+                except OSError:
+                    if attempt < 4:
+                        time.sleep(0.05)
+                    else:
+                        failures.append(cam.id)
         original = getattr(cam, "original_stream_url", None)
         cam.stream_url = original or pilot_map.get(cam.camera_code, {}).get("stream_url")
         cam.recording_time = None

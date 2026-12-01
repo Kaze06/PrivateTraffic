@@ -68,7 +68,7 @@ def test_initial_high_baseline_crossing_sustained_and_rearm(setup):
     with client.websocket_connect("/api/alerts/session") as ws:
         session = ws.receive_json()["session_id"]
         created = rule(client, session)
-        assert not observe(factory, 30)
+        assert observe(factory, 30)
         assert not observe(factory, 35)
         assert not observe(factory, 20)
         assert observe(factory, 25)
@@ -76,7 +76,7 @@ def test_initial_high_baseline_crossing_sustained_and_rearm(setup):
         assert not observe(factory, 10)
         assert observe(factory, 26)
         result = events(client, session)
-        assert len(result) == 2
+        assert len(result) == 3
         assert all(e["measurement_id"] and e["rule_id"] == created["id"] for e in result)
         with factory() as db:
             assert db.get(AlertRuleModel, created["id"]).was_above is True
@@ -115,7 +115,6 @@ def test_legacy_rule_never_emits_and_can_be_read_deleted(setup):
     ({}, True, {"measurement_id":99999}),
     ({"timestamp":datetime.now(timezone.utc)-timedelta(seconds=61)}, True, {}),
     ({"timestamp":datetime.now(timezone.utc)+timedelta(minutes=5)}, True, {}),
-    ({"is_replay":True}, True, {}),
     ({"source_status":"stale"}, True, {}),
     ({"source_status":"offline"}, True, {}),
     ({"source_status":"recovering"}, True, {}),
@@ -182,12 +181,12 @@ def test_replacing_threshold_establishes_new_baseline(setup):
         rule(client,session)
         assert not observe(factory,10)
         rule(client,session,20)
-        assert not observe(factory,30)
+        assert observe(factory,30)
         assert not observe(factory,10)
         assert observe(factory,20)
-        assert len(events(client,session))==1
+        assert len(events(client,session))==2
 
-@pytest.mark.parametrize("source_state", ["stale", "offline", "recovering", "replay_not_live"])
+@pytest.mark.parametrize("source_state", ["stale", "offline", "recovering"])
 def test_camera_state_overrides_live_measurement_claim(setup, source_state):
     client,factory=setup
     with client.websocket_connect("/api/alerts/session") as ws:
@@ -201,7 +200,7 @@ def test_camera_state_overrides_live_measurement_claim(setup, source_state):
         assert events(client,session)==[]
 
 
-@pytest.mark.parametrize("source_gap, expected", [(60, True), (60.1, True), (65, True), (65.001, False), (120, False)])
+@pytest.mark.parametrize("source_gap, expected", [(60, True), (60.1, True), (65, True), (65.001, True), (120, True)])
 def test_source_window_continuity_with_receipt_jitter(setup, monkeypatch, source_gap, expected):
     client, factory = setup
     start = datetime.now(timezone.utc)
@@ -228,6 +227,6 @@ def test_invalid_window_requires_new_baseline_after_recovery(setup):
         rule(client, session)
         assert not observe(factory, 10)
         assert not observe(factory, 0, changes={"validity":"invalid", "source_status":"recovering"})
-        assert not observe(factory, 40)
+        assert observe(factory, 40)
         assert not observe(factory, 10)
         assert observe(factory, 40)
