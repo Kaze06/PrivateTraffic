@@ -87,13 +87,15 @@ class MonotonicPacedReader:
         if not self.is_replay:
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
             raw_fps = cap.get(cv2.CAP_PROP_FPS)
-            if math.isfinite(raw_fps) and 5.0 <= raw_fps <= 30.0:
-                self.target_fps = float(raw_fps)
+            if math.isfinite(raw_fps) and raw_fps > 0:
+                self.target_fps = min(30.0, max(5.0, float(raw_fps)))
         sequence = 0
         fail_count = 0
         pace_start = time.monotonic()
         previous_position = None
         last_receipt_time = None
+        last_paced_at = None
+        saturated_since = None
         fps = cap.get(cv2.CAP_PROP_FPS) if self.is_local_file else 0
         try:
             while self.running:
@@ -110,8 +112,8 @@ class MonotonicPacedReader:
                     if not self.is_replay:
                         cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
                         raw_fps = cap.get(cv2.CAP_PROP_FPS)
-                        if math.isfinite(raw_fps) and 5.0 <= raw_fps <= 30.0:
-                            self.target_fps = float(raw_fps)
+                        if math.isfinite(raw_fps) and raw_fps > 0:
+                            self.target_fps = min(30.0, max(5.0, float(raw_fps)))
                     fail_count = 0
                     continue
                 try:
@@ -154,6 +156,12 @@ class MonotonicPacedReader:
                         if 0 < delay < 5:
                             time.sleep(delay)
                     elif self.receipt_time:
+                        # Never catch up in a burst after network or inference stalls.
+                        if last_paced_at is not None:
+                            delay = last_paced_at + 1.0 / self.target_fps - time.monotonic()
+                            if delay > 0:
+                                time.sleep(delay)
+                        last_paced_at = time.monotonic()
                         observed = datetime.now(timezone.utc)
                         if last_receipt_time is not None and observed <= last_receipt_time:
                             observed = last_receipt_time + timedelta(microseconds=1)
@@ -167,11 +175,22 @@ class MonotonicPacedReader:
                 basis = "source_observation" if self.is_replay else ("system_received" if self.receipt_time else "source_observation")
                 packet = SourceFrame(frame, observed, sequence, self.is_replay, reason, basis)
                 while self.running:
+                    if self.receipt_time:
+                        if self.frame_queue.qsize() < self.frame_queue.maxsize // 2:
+                            saturated_since = None
+                        elif self.frame_queue.full() and saturated_since is None:
+                            saturated_since = time.monotonic()
+                        if saturated_since is not None and time.monotonic() - saturated_since >= 2:
+                            self.failure_reason = "live_inference_backpressure"
+                            self.running = False
+                            break
                     try:
                         self.frame_queue.put(packet, timeout=0.1)
                         break
                     except queue.Full:
-                        if not self.is_replay:
+                        if self.receipt_time and saturated_since is None:
+                            saturated_since = time.monotonic()
+                        if not self.is_replay and not self.receipt_time:
                             try:
                                 self.frame_queue.get_nowait()
                             except queue.Empty:
@@ -282,8 +301,8 @@ class SourceWindow:
 
 
 class ReceiptTimeWindow:
-    """Estimate arrival rate after excluding a two-second startup snapshot."""
-    def __init__(self, publish_interval=5, min_window_seconds=15):
+    """Estimate arrival rate after excluding a three-second startup snapshot."""
+    def __init__(self, publish_interval=5, min_window_seconds=30):
         if not 0 < min_window_seconds <= 60 or not 0 < publish_interval <= 60:
             raise ValueError("receipt_window_intervals_must_be_between_0_and_60")
         self.publish_interval = publish_interval
@@ -308,7 +327,7 @@ class ReceiptTimeWindow:
             self.snapshot_started = received_at
         if self.start is None:
             self.seed_track_ids.update(ids)
-            if (received_at - self.snapshot_started).total_seconds() >= 2:
+            if (received_at - self.snapshot_started).total_seconds() >= 3:
                 self.start = received_at
             return None
         self.tracks.update({tid: received_at for tid in ids - self.seed_track_ids})
@@ -593,6 +612,8 @@ def main():
                                     break
                                 time.sleep(0.01)
                         detector.reset()
+                        if hasattr(detector, "tracker"):
+                            detector.tracker.adaptive = receipt_time
                         processor = ObservationProcessor(camera_id, detector, session,
                             "system_received" if receipt_time else "source_observation", info.get("replay_run_id"))
                         signature = new_signature
@@ -604,6 +625,9 @@ def main():
                 continue
             packet = reader.get_paced_frame()
             try:
+                if not reader.is_replay and getattr(reader, "failure_reason", None):
+                    processor.invalid(reader.failure_reason, False)
+                    raise RuntimeError(reader.failure_reason)
                 if packet is not None:
                     last_packet_at = time.monotonic()
                     processor.process(packet)

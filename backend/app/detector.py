@@ -44,10 +44,13 @@ def predict_vehicles(engine, frame_rgb, threshold):
 
 class DirectVehicleTracker:
     def __init__(self, iou_threshold: float = 0.20, max_dist: float = 50.0, max_age: int = 45,
-                 *, adaptive: bool = False):
+                 *, adaptive: bool = False, min_hits: int = 3):
         self.iou_threshold = iou_threshold
         self.max_dist = max_dist
         self.max_age = max_age
+        if min_hits < 1:
+            raise ValueError("min_hits must be positive")
+        self.min_hits = min_hits
         self.adaptive = adaptive
         self.next_id = 1
         self.tracks = {}
@@ -82,6 +85,11 @@ class DirectVehicleTracker:
             prev_boxes = np.array([self.tracks[tid]["box"] for tid in prev_ids], dtype=np.float32)
             prev_centroids = np.array([self.tracks[tid]["centroid"] for tid in prev_ids], dtype=np.float32)
 
+            if self.adaptive:
+                displacement = np.array([self.tracks[tid]["velocity"] * min(self.tracks[tid]["lost_count"], 5)
+                                         for tid in prev_ids], dtype=np.float32)
+                prev_centroids = prev_centroids + displacement
+                prev_boxes = prev_boxes + np.tile(displacement, (1, 2))
             ious = self._compute_iou_batch(boxes, prev_boxes)
             ious[~eligible, :] = -1
             for _ in range(min(len(boxes), len(prev_ids))):
@@ -108,7 +116,9 @@ class DirectVehicleTracker:
                     dist = float(np.linalg.norm(c - prev_centroids[p_idx]))
                     limit = self.max_dist
                     if self.adaptive:
-                        limit += 3.0 * min(self.tracks[tid]["lost_count"], 10)
+                        old_box = self.tracks[tid]["box"]
+                        size = max(old_box[2] - old_box[0], old_box[3] - old_box[1])
+                        limit = max(self.max_dist, size * 1.5)
                     if dist < limit and dist < best_dist:
                         best_dist = dist
                         best_tid = tid
@@ -133,16 +143,17 @@ class DirectVehicleTracker:
             previous = self.tracks.get(tid)
             hits = previous["hits"] + 1 if previous is not None else 1
             box = boxes[i]
-            if self.adaptive and previous is not None:
-                box = 0.80 * box + 0.20 * previous["box"]
+            velocity = ((centroids[i] - previous["centroid"]) / max(1, previous["lost_count"])
+                        if previous is not None else np.zeros(2, dtype=np.float32))
             self.tracks[tid] = {
                 "box": box,
                 "centroid": centroids[i],
                 "lost_count": 0,
                 "hits": hits,
+                "velocity": velocity,
             }
             # An adaptive track may confirm after a short detection gap.
-            if not self.adaptive or hits >= 2:
+            if hits >= self.min_hits:
                 confirmed_ids[i] = tid
 
         self.tracks = {tid: tr for tid, tr in self.tracks.items() if tr["lost_count"] <= self.max_age}

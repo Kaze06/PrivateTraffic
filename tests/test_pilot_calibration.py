@@ -20,11 +20,13 @@ from app.routers.cameras import get_camera_current_status
 from app.schemas import MeasurementCreate
 
 CODES = ['C8351', 'C1628', 'C825', 'C631']
+THRESHOLDS = {'C8351': (33,142), 'C1628': (28,170), 'C631': (10,135), 'C825': (15,146)}
 
 def test_all_pilot_configurations_valid():
     entries = camera_service.load_pilot_codes()
     for code in CODES:
         entry = entries[code]
+        assert (entry["calibration_t1"], entry["calibration_t2"]) == THRESHOLDS[code]
         assert calibration_valid(SimpleNamespace(**{k: entry.get(k) for k in
             ('calibration_t1', 'calibration_t2', 'calibration_note')}))
 
@@ -42,14 +44,16 @@ def database(tmp_path):
     engine.dispose()
 
 @pytest.mark.parametrize('replay', [False, True])
-@pytest.mark.parametrize('flow,level', [(32, 'clear'), (33, 'normal'), (141, 'normal'), (142, 'congested')])
-def test_existing_database_backfill_and_measurement_status(database, replay, flow, level):
+@pytest.mark.parametrize('boundary,level', [(0, 'clear'), (1, 'normal'), (2, 'normal'), (3, 'congested')])
+def test_existing_database_backfill_and_measurement_status(database, replay, boundary, level):
     engine, _ = database
     with Session(engine) as db:
         assert camera_service.initialize_camera_database(db) == 6
         for code in CODES + ['OTHER']:
             cam = db.get(CameraSourceModel, code)
             assert calibration_valid(cam) == (code in CODES)
+            low, high = THRESHOLDS.get(code, (33,142))
+            flow = (low-1,low,high-1,high)[boundary]
             stamp = datetime.now(timezone.utc) - timedelta(seconds=1)
             if replay:
                 cam.current_status = 'replay_not_live'
@@ -78,7 +82,7 @@ def test_backfill_preserves_custom_and_fills_partial(database, monkeypatch):
         for _ in range(2):
             camera_service.initialize_camera_database(db)
             assert (custom.calibration_t1, custom.calibration_t2, custom.calibration_note) == (12, 70, 'Road evidence')
-            assert (partial.calibration_t1, partial.calibration_t2) == (33, 142)
+            assert (partial.calibration_t1, partial.calibration_t2) == (10, 135)
             assert calibration_valid(partial)
 
 def test_all_script_applies_every_configured_camera(database):

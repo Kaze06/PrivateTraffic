@@ -3,7 +3,7 @@
 This contract describes the current implementation. Task2 and Task3 are historical design references.
 
 ## Measurements and status
-The RF-DETR worker counts distinct vehicle track IDs in each 60-second source-time window. In `system_received` mode it first collects a two-second startup snapshot and excludes those track IDs until reset. Counting starts at the snapshot completion frame. After at least 15 seconds of counting, it publishes a rolling trailing-minute count every 5 seconds, normalizing the actual window (up to 60 seconds) to vehicles per minute. Frames continue to stream throughout snapshot and warm-up; the first result normally arrives about 17 seconds after the first processed frame. The Y4M bridge can submit line-crossing counts as replay; use matching counting rules when comparing results. The optional adaptive tracker is only exposed through the offline recording evaluator.
+The RF-DETR worker counts distinct vehicle track IDs in each 60-second source-time window. In `system_received` mode it first collects a three-second startup snapshot and excludes those track IDs until reset. Counting starts at the snapshot completion frame. After at least 30 seconds of counting, it publishes a rolling trailing-minute count every 5 seconds, normalizing the actual window (up to 60 seconds) to vehicles per minute. Frames continue to stream throughout snapshot and warm-up; the first result normally arrives about 33 seconds after the first processed frame. The Y4M bridge can submit line-crossing counts as replay; use matching counting rules when comparing results. Adaptive tracking is enabled in live receipt-time mode and is also available in the offline recording evaluator.
 Existing POST /api/measurements payload names remain: camera_id, timestamp, vehicle_count, flow_per_minute, is_replay, source_status. `timestamp_basis` defaults to `source_observation`. Source-observation and replay measurements retain the 60-second window and flow equals count. Live measurements may use `system_received` when the worker is started with `--receipt-time`; this records the UTC time the worker reads each frame, uses windows up to 60 seconds, and sets flow to `vehicle_count * 60 / window_seconds`. Live timestamps must be timezone-aware, increasing, not future and <=60 seconds old. Invalid input cannot advance last valid time or fire an alert. A late/duplicate submission should be rejected rather than overwrite a valid result.
 
 Detection view calls `POST /api/detection/start` with the selected live camera ID. The API checks detector packages before starting one `run_detector_worker.py --receipt-time` process; repeated starts for the same active camera reuse it. A request for another camera stops and replaces the child under the manager lock, so an EOF-bound replay cannot accept a switch and then abandon it. `GET /api/detection/status` reports idle, starting, running, waiting_for_frame, completed or failed, including the last worker error on failure. Switching to Raw video and API shutdown stop the process. The supported deployment uses one Uvicorn worker.
@@ -59,3 +59,25 @@ The default invocation still applies C8351 only; `--camera-code` remains support
 Startup backfill is the preferred option when custom thresholds must be retained.
 
 Alert baseline correction: an unknown baseline (`was_above is None`), including after interrupted observations or a time-basis change, never fires. Only an explicit below-to-at/above transition fires. The demo branch retains replay alert eligibility; replay counting and source timestamps are unchanged.
+
+## Live stability and measured threshold update (2026-12-01)
+User-provided measured thresholds supersede the three provisional defaults:
+C1628 28/170, C631 10/135, C825 15/146 vehicles/min. C8351 stays 33/142.
+Raw calibration samples were not supplied with these values. Startup still
+preserves valid custom calibrations; explicitly apply each selected camera with
+`python python_code/apply_camera_calibration.py --database PATH --pilot-config pilot_cameras.json --camera-code CODE`
+to replace an existing provisional calibration. This does not rewrite historical measurements.
+
+Receipt-time OpenCV reads are paced at reported FPS clamped to 5-30 (15 when
+unknown). No burst catch-up follows a read stall. A full receipt queue applies
+backpressure instead of dropping old frames. Slow inference may increase delay;
+receipt timestamps still do not establish the source's original observation time.
+Tracks require three hits before publishing a positive ID. Live receipt mode
+uses box-size distance gates and bounded velocity prediction for matching.
+Replay retains its source-time reader and 60-second counting window, while the
+shared tracker also requires three hits. Recorded counts can therefore change.
+The three-second snapshot gathers confirmed seed IDs; the following 30-second
+warm-up caps the initial normalization multiplier at two. This is not a guarantee
+against ID switches or a measured accuracy result.
+
+Receipt queue saturation lasting two seconds without falling below half capacity fails closed with `live_inference_backpressure`: the worker posts an invalid measurement, clears its frame and exits. Restart detection after resolving throughput limits; do not silently accumulate upstream delay.

@@ -21,35 +21,35 @@ def test_receipt_window_seeds_then_warms_and_publishes_every_five_seconds():
     start = datetime.now(timezone.utc)
     assert window.add(start, [1, 2]) is None
     assert window.add(start + timedelta(seconds=1), [2, 3]) is None
-    assert window.add(start + timedelta(seconds=2), [1, 2, 3]) is None
-    assert window.start == start + timedelta(seconds=2)
+    assert window.add(start + timedelta(seconds=3), [1, 2, 3]) is None
+    assert window.start == start + timedelta(seconds=3)
     assert window.seed_track_ids == {1, 2, 3}
-    for second in range(3, 17):
+    for second in range(4, 33):
         assert window.add(start + timedelta(seconds=second), [1, 2, 3, 4]) is None
-    first = window.add(start + timedelta(seconds=17), [1, 2, 3, 4, 5])
+    first = window.add(start + timedelta(seconds=33), [1, 2, 3, 4, 5])
     assert first['vehicle_count'] == 2
-    assert first['window_seconds'] == 15
-    assert first['flow_per_minute'] == 8
+    assert first['window_seconds'] == 30
+    assert first['flow_per_minute'] == 4
     assert first['timestamp_basis'] == 'system_received'
-    assert window.add(start + timedelta(seconds=21), [6]) is None
-    second = window.add(start + timedelta(seconds=22), [6])
+    assert window.add(start + timedelta(seconds=37), [6]) is None
+    second = window.add(start + timedelta(seconds=38), [6])
     assert second['vehicle_count'] == 3
-    assert second['flow_per_minute'] == 9
-    assert second['window_seconds'] == 20
-    result = window.add(start + timedelta(seconds=82), [])
+    assert second['flow_per_minute'] == 3 * 60 / 35
+    assert second['window_seconds'] == 35
+    result = window.add(start + timedelta(seconds=98), [])
     assert result['vehicle_count'] == 0
     assert result['window_seconds'] == 60
     assert result['flow_per_minute'] == 0
 
 
 def test_empty_snapshot_does_not_exclude_later_arrivals():
-    window = worker.ReceiptTimeWindow(min_window_seconds=15)
+    window = worker.ReceiptTimeWindow(min_window_seconds=30)
     start = datetime.now(timezone.utc)
     window.add(start, [])
-    window.add(start + timedelta(seconds=2), [])
-    result = window.add(start + timedelta(seconds=17), [1])
+    window.add(start + timedelta(seconds=3), [])
+    result = window.add(start + timedelta(seconds=33), [1])
     assert result['vehicle_count'] == 1
-    assert result['flow_per_minute'] == 4
+    assert result['flow_per_minute'] == 2
 
 
 
@@ -78,18 +78,18 @@ def test_worker_pushes_frames_during_snapshot_and_warmup(monkeypatch):
         image, None, SimpleNamespace(tracker_id=[1, 2])), reset=lambda: None)
     session = Session()
     processor = worker.ObservationProcessor('test', detector, session, 'system_received')
-    start = datetime.now(timezone.utc) - timedelta(seconds=25)
-    for second in range(17):
+    start = datetime.now(timezone.utc) - timedelta(seconds=40)
+    for second in range(33):
         processor.process(worker.SourceFrame(object(), start + timedelta(seconds=second),
             second, False, timestamp_basis='system_received'))
-    assert len(frames) == 17
+    assert len(frames) == 33
     assert session.sent == []
-    processor.process(worker.SourceFrame(object(), start + timedelta(seconds=17),
-        17, False, timestamp_basis='system_received'))
-    assert len(frames) == 18
+    processor.process(worker.SourceFrame(object(), start + timedelta(seconds=33),
+        33, False, timestamp_basis='system_received'))
+    assert len(frames) == 34
     assert len(session.sent) == 1
     assert session.sent[0]['vehicle_count'] == 0
-    assert session.sent[0]['window_seconds'] == 15
+    assert session.sent[0]['window_seconds'] == 30
 
 
 def test_receipt_measurements_keep_basis_and_trigger_page_alert():
