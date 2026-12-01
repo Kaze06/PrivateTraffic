@@ -135,7 +135,7 @@ def evaluate_threshold_crossing(db: Session, camera_id: str, flow_vpm: float,
             if not continuous:
                 rule.was_above = None
             above = flow_vpm >= rule.threshold_vpm
-            if not rule.was_above and above:
+            if rule.was_above is False and above:
                 event = AlertEventModel(rule_id=rule.id, camera_id=camera_id,
                     measurement_id=measurement.id, trigger_time=now,
                     flow_at_trigger=flow_vpm, threshold_vpm=rule.threshold_vpm,

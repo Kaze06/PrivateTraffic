@@ -266,7 +266,7 @@ def test_purge_replays_resets_camera_to_live_even_when_unlink_is_locked(monkeypa
     engine.dispose()
 
 
-def test_unified_alert_triggers_immediately_for_both_live_and_replay(monkeypatch):
+def test_unified_alert_first_high_only_establishes_baseline(monkeypatch):
     from datetime import timedelta
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
@@ -311,18 +311,18 @@ def test_unified_alert_triggers_immediately_for_both_live_and_replay(monkeypatch
             assert client.post("/api/alerts/rules", json={"camera_id": "cam-replay", "session_id": sid, "threshold_vpm": 25}).status_code == 201
 
             now = datetime.now(timezone.utc)
-            # Live: first observation >= 25 triggers immediately, sustained does not spam, drop+rise re-triggers
-            assert client.post("/api/measurements", json={"camera_id": "cam-live", "timestamp": (now - timedelta(seconds=20)).isoformat(), "vehicle_count": 30, "flow_per_minute": 30}).json()["alert_triggered"] is True
+            # First high establishes baseline; only a later drop and rise fires.
+            assert client.post("/api/measurements", json={"camera_id": "cam-live", "timestamp": (now - timedelta(seconds=20)).isoformat(), "vehicle_count": 30, "flow_per_minute": 30}).json()["alert_triggered"] is False
             assert client.post("/api/measurements", json={"camera_id": "cam-live", "timestamp": (now - timedelta(seconds=15)).isoformat(), "vehicle_count": 35, "flow_per_minute": 35}).json()["alert_triggered"] is False
             assert client.post("/api/measurements", json={"camera_id": "cam-live", "timestamp": (now - timedelta(seconds=10)).isoformat(), "vehicle_count": 10, "flow_per_minute": 10}).json()["alert_triggered"] is False
             assert client.post("/api/measurements", json={"camera_id": "cam-live", "timestamp": (now - timedelta(seconds=5)).isoformat(), "vehicle_count": 25, "flow_per_minute": 25}).json()["alert_triggered"] is True
-            assert len(client.get("/api/alerts/events", params={"camera_id": "cam-live", "session_id": sid}).json()) == 2
+            assert len(client.get("/api/alerts/events", params={"camera_id": "cam-live", "session_id": sid}).json()) == 1
 
             # Replay: identical behavior!
-            assert client.post("/api/measurements", json={"camera_id": "cam-replay", "timestamp": (rec_start + timedelta(seconds=60)).isoformat(), "vehicle_count": 30, "flow_per_minute": 30, "is_replay": True, "replay_run_id": "run-1"}).json()["alert_triggered"] is True
+            assert client.post("/api/measurements", json={"camera_id": "cam-replay", "timestamp": (rec_start + timedelta(seconds=60)).isoformat(), "vehicle_count": 30, "flow_per_minute": 30, "is_replay": True, "replay_run_id": "run-1"}).json()["alert_triggered"] is False
             assert client.post("/api/measurements", json={"camera_id": "cam-replay", "timestamp": (rec_start + timedelta(seconds=120)).isoformat(), "vehicle_count": 40, "flow_per_minute": 40, "is_replay": True, "replay_run_id": "run-1"}).json()["alert_triggered"] is False
             assert client.post("/api/measurements", json={"camera_id": "cam-replay", "timestamp": (rec_start + timedelta(seconds=180)).isoformat(), "vehicle_count": 10, "flow_per_minute": 10, "is_replay": True, "replay_run_id": "run-1"}).json()["alert_triggered"] is False
             assert client.post("/api/measurements", json={"camera_id": "cam-replay", "timestamp": (rec_start + timedelta(seconds=240)).isoformat(), "vehicle_count": 25, "flow_per_minute": 25, "is_replay": True, "replay_run_id": "run-1"}).json()["alert_triggered"] is True
-            assert len(client.get("/api/alerts/events", params={"camera_id": "cam-replay", "session_id": sid}).json()) == 2
+            assert len(client.get("/api/alerts/events", params={"camera_id": "cam-replay", "session_id": sid}).json()) == 1
 
     engine.dispose()

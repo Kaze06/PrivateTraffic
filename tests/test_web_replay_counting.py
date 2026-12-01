@@ -339,7 +339,7 @@ def test_camera_selected_at_replay_eof_still_starts_live_counting(api, monkeypat
         def stop(self):
             self.stopped = True
 
-    started = datetime.now(timezone.utc) - timedelta(seconds=10)
+    started = datetime.now(timezone.utc) - timedelta(seconds=25)
 
     class Live:
         is_replay = ended = False
@@ -349,7 +349,7 @@ def test_camera_selected_at_replay_eof_still_starts_live_counting(api, monkeypat
 
         def get_paced_frame(self):
             self.sequence += 1
-            if self.sequence > 6:
+            if self.sequence > 18:
                 raise KeyboardInterrupt
             return worker.SourceFrame(object(), started + timedelta(seconds=self.sequence - 1),
                                       self.sequence, False, timestamp_basis="system_received")

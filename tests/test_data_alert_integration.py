@@ -28,7 +28,7 @@ def test_real_routes_crossing_failure_recovery_and_explicit_replay(api, monkeypa
         assert not post(32)
         assert not post(20)
         assert not post(0, timestamp=None, validity="invalid", no_measurement_reason="inference_failed")
-        assert post(30)  # recovery triggers immediately when above threshold
+        assert not post(30)  # recovery establishes a new baseline
         assert not post(20)
         assert post(30)
         with sessions() as db:
@@ -43,14 +43,14 @@ def test_real_routes_crossing_failure_recovery_and_explicit_replay(api, monkeypa
             cam.current_status = "recovering"
             cam.recording_time = None
             db.commit()
-        assert post(30)
+        assert not post(30)
         events = client.get("/api/alerts/events", params={"camera_id": "test", "session_id": session_id}).json()
-        assert len(events) == 4
+        assert len(events) == 2
 
 
 @pytest.mark.skipif(not hasattr(alerts, "_sessions"), reason="Requires page-session alert implementation")
 @pytest.mark.parametrize("monitor_stale", [False, True])
-@pytest.mark.parametrize("source_gap, expected_alert", [(60, True), (65, True), (65.01, True)])
+@pytest.mark.parametrize("source_gap, expected_alert", [(60, True), (65, True), (65.01, False)])
 def test_source_window_continuity_survives_receipt_delay_and_monitor_stale(api, monkeypatch, monitor_stale, source_gap, expected_alert):
     client, sessions, _ = api
     client.app.include_router(alerts.router)

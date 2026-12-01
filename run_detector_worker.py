@@ -282,9 +282,12 @@ class SourceWindow:
 
 
 class ReceiptTimeWindow:
-    """Estimate vehicles per minute from distinct tracks in the trailing minute."""
-    def __init__(self, publish_interval=5):
+    """Estimate arrival rate after excluding a two-second startup snapshot."""
+    def __init__(self, publish_interval=5, min_window_seconds=15):
+        if not 0 < min_window_seconds <= 60 or not 0 < publish_interval <= 60:
+            raise ValueError("receipt_window_intervals_must_be_between_0_and_60")
         self.publish_interval = publish_interval
+        self.min_window_seconds = min_window_seconds
         self.reset()
 
     def reset(self):
@@ -292,19 +295,27 @@ class ReceiptTimeWindow:
         self.last_received = None
         self.last_emitted = None
         self.tracks = {}
+        self.snapshot_started = None
+        self.seed_track_ids = set()
 
     def add(self, received_at, tracker_ids):
         if self.last_received is not None and received_at <= self.last_received:
             self.reset()
             raise ValueError("receipt_time_not_increasing")
-        if self.start is None:
-            self.start = received_at
         self.last_received = received_at
-        self.tracks.update({int(tid): received_at for tid in tracker_ids if int(tid) > 0})
+        ids = {int(tid) for tid in tracker_ids if int(tid) > 0}
+        if self.snapshot_started is None:
+            self.snapshot_started = received_at
+        if self.start is None:
+            self.seed_track_ids.update(ids)
+            if (received_at - self.snapshot_started).total_seconds() >= 2:
+                self.start = received_at
+            return None
+        self.tracks.update({tid: received_at for tid in ids - self.seed_track_ids})
         cutoff = received_at - timedelta(seconds=60)
         self.tracks = {tid: seen for tid, seen in self.tracks.items() if seen > cutoff}
         elapsed = min(60.0, (received_at - self.start).total_seconds())
-        if elapsed < self.publish_interval:
+        if elapsed < self.min_window_seconds:
             return None
         if self.last_emitted and (received_at - self.last_emitted).total_seconds() < self.publish_interval:
             return None

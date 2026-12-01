@@ -16,30 +16,41 @@ from app.models import AlertEventModel, CameraSourceModel, TrafficMeasurementMod
 from app.routers import alerts, cameras, measurements
 
 
-def test_receipt_window_publishes_normalized_rate_every_five_seconds():
+def test_receipt_window_seeds_then_warms_and_publishes_every_five_seconds():
     window = worker.ReceiptTimeWindow()
     start = datetime.now(timezone.utc)
     assert window.add(start, [1, 2]) is None
-    first = window.add(start + timedelta(seconds=5), [1, 2])
-    assert first["window_seconds"] == 5
-    assert first["vehicle_count"] == 2
-    assert first["flow_per_minute"] == 24
-    assert first["timestamp_basis"] == "system_received"
-    assert window.add(start + timedelta(seconds=9), [1, 2, 3]) is None
-    second = window.add(start + timedelta(seconds=10), [1, 2, 3])
-    assert second["vehicle_count"] == 3
-    assert second["flow_per_minute"] == 18
+    assert window.add(start + timedelta(seconds=1), [2, 3]) is None
+    assert window.add(start + timedelta(seconds=2), [1, 2, 3]) is None
+    assert window.start == start + timedelta(seconds=2)
+    assert window.seed_track_ids == {1, 2, 3}
+    for second in range(3, 17):
+        assert window.add(start + timedelta(seconds=second), [1, 2, 3, 4]) is None
+    first = window.add(start + timedelta(seconds=17), [1, 2, 3, 4, 5])
+    assert first['vehicle_count'] == 2
+    assert first['window_seconds'] == 15
+    assert first['flow_per_minute'] == 8
+    assert first['timestamp_basis'] == 'system_received'
+    assert window.add(start + timedelta(seconds=21), [6]) is None
+    second = window.add(start + timedelta(seconds=22), [6])
+    assert second['vehicle_count'] == 3
+    assert second['flow_per_minute'] == 9
+    assert second['window_seconds'] == 20
+    result = window.add(start + timedelta(seconds=82), [])
+    assert result['vehicle_count'] == 0
+    assert result['window_seconds'] == 60
+    assert result['flow_per_minute'] == 0
 
 
-def test_receipt_window_expires_tracks_after_one_minute():
-    window = worker.ReceiptTimeWindow()
+def test_empty_snapshot_does_not_exclude_later_arrivals():
+    window = worker.ReceiptTimeWindow(min_window_seconds=15)
     start = datetime.now(timezone.utc)
-    window.add(start, [1])
-    window.add(start + timedelta(seconds=5), [1])
-    result = window.add(start + timedelta(seconds=65), [])
-    assert result["vehicle_count"] == 0
-    assert result["window_seconds"] == 60
-    assert result["flow_per_minute"] == 0
+    window.add(start, [])
+    window.add(start + timedelta(seconds=2), [])
+    result = window.add(start + timedelta(seconds=17), [1])
+    assert result['vehicle_count'] == 1
+    assert result['flow_per_minute'] == 4
+
 
 
 def test_receipt_window_resets_on_nonincreasing_clock():
@@ -54,6 +65,31 @@ def test_receipt_window_resets_on_nonincreasing_clock():
         raise AssertionError("nonincreasing receipt time must reset the rolling window")
     assert window.start is None
     assert window.tracks == {}
+    assert window.seed_track_ids == set()
+    assert window.snapshot_started is None
+
+
+def test_worker_pushes_frames_during_snapshot_and_warmup(monkeypatch):
+    from types import SimpleNamespace
+    from test_source_time_fail_closed import Session
+    frames = []
+    monkeypatch.setattr(worker, 'write_shm_frame', lambda *args: frames.append(args))
+    detector = SimpleNamespace(process_frame=lambda image: (
+        image, None, SimpleNamespace(tracker_id=[1, 2])), reset=lambda: None)
+    session = Session()
+    processor = worker.ObservationProcessor('test', detector, session, 'system_received')
+    start = datetime.now(timezone.utc) - timedelta(seconds=25)
+    for second in range(17):
+        processor.process(worker.SourceFrame(object(), start + timedelta(seconds=second),
+            second, False, timestamp_basis='system_received'))
+    assert len(frames) == 17
+    assert session.sent == []
+    processor.process(worker.SourceFrame(object(), start + timedelta(seconds=17),
+        17, False, timestamp_basis='system_received'))
+    assert len(frames) == 18
+    assert len(session.sent) == 1
+    assert session.sent[0]['vehicle_count'] == 0
+    assert session.sent[0]['window_seconds'] == 15
 
 
 def test_receipt_measurements_keep_basis_and_trigger_page_alert():
@@ -113,13 +149,13 @@ def test_receipt_measurements_keep_basis_and_trigger_page_alert():
                 "camera_id": "test", "timestamp": source_time.isoformat(),
                 "vehicle_count": 30, "flow_per_minute": 30,
             })
-            assert switched.status_code == 201 and switched.json()["alert_triggered"]
+            assert switched.status_code == 201 and not switched.json()["alert_triggered"]
             assert len(client.get("/api/alerts/events", params={
                 "camera_id": "test", "session_id": session_id,
-            }).json()) == 2
+            }).json()) == 1
             with factory() as db:
                 assert db.query(TrafficMeasurementModel).count() == 3
-                assert db.query(AlertEventModel).count() == 2
+                assert db.query(AlertEventModel).count() == 1
     engine.dispose()
 
 
