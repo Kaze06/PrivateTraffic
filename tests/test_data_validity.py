@@ -357,10 +357,10 @@ def test_cli_worker_stops_when_replay_is_purged_during_active_read(api, monkeypa
     monkeypatch.setattr(worker, "VehicleDetector", lambda: SimpleNamespace(reset=lambda: None))
     monkeypatch.setattr(worker, "MonotonicPacedReader", Reader)
     ticks = itertools.count(0, 3)
-    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
     worker.main()
     assert len(readers) == 1 and readers[0].stopped
-    assert measurement_codes == [409]
+    assert measurement_codes == []  # EOF refresh detects retirement before posting.
     status = client.get("/api/cameras/test/status").json()
     assert not status["is_replay"] and status["recording_time"] is None
     assert status["stream_url"] == "https://example.test/live.m3u8"

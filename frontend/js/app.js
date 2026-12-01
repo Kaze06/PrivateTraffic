@@ -382,7 +382,7 @@ function clearDetectionWs() {
   }
 }
 
-function connectDetectionWs(cameraId) {
+function connectDetectionWs(cameraId, reconnectDelay = 300) {
   if (currentVideoMode !== "augmented" || cameraId !== currentCameraId) return;
   clearDetectionWs();
   const overlayCanvas = document.getElementById("detection-overlay-canvas");
@@ -394,22 +394,42 @@ function connectDetectionWs(cameraId) {
   ws.binaryType = "blob";
 
   const ctx = overlayCanvas.getContext("2d");
-  ws.onmessage = async (evt) => {
-    if (ws !== augmentedWs || currentVideoMode !== "augmented" || cameraId !== currentCameraId) return;
+  let isDecoding = false;
+  let pendingBlob = null;
+  const isCurrent = () => ws === augmentedWs && currentVideoMode === "augmented" && cameraId === currentCameraId;
+  const decodeLatest = async () => {
+    if (isDecoding) return;
+    isDecoding = true;
     try {
-      const bmp = await createImageBitmap(evt.data);
-      try {
-        if (ws === augmentedWs && currentVideoMode === "augmented" && cameraId === currentCameraId) {
-          cvOfflineNotice.style.display = "none";
-          ctx.drawImage(bmp, 0, 0, overlayCanvas.width, overlayCanvas.height);
-        }
-      } finally {
-        bmp.close();
+      while (pendingBlob && isCurrent()) {
+        const blob = pendingBlob;
+        pendingBlob = null;
+        try {
+          const bmp = await createImageBitmap(blob);
+          try {
+            if (isCurrent()) {
+              reconnectDelay = 300;
+              cvOfflineNotice.style.display = "none";
+              ctx.drawImage(bmp, 0, 0, overlayCanvas.width, overlayCanvas.height);
+            }
+          } finally {
+            bmp.close();
+          }
+        } catch (e) { }
       }
-    } catch (e) { }
+    } finally {
+      pendingBlob = null;
+      isDecoding = false;
+    }
+  };
+  ws.onmessage = (evt) => {
+    if (!isCurrent()) return;
+    pendingBlob = evt.data;
+    void decodeLatest();
   };
 
   ws.onclose = () => {
+    pendingBlob = null;
     if (ws !== augmentedWs) return;
     augmentedWs = null;
     if (
@@ -418,7 +438,7 @@ function connectDetectionWs(cameraId) {
       && detectionTerminalState !== "completed"
       && detectionTerminalState !== "failed"
     ) {
-      augmentedWsReconnectTimer = setTimeout(() => connectDetectionWs(cameraId), 1000);
+      augmentedWsReconnectTimer = setTimeout(() => connectDetectionWs(cameraId, Math.min(reconnectDelay * 2, 3000)), reconnectDelay);
     }
   };
 }

@@ -98,7 +98,7 @@ async def websocket_video_stream(websocket: WebSocket, camera_id: str):
                     await asyncio.sleep(0.015)
                     continue
                 try:
-                    await websocket.send_bytes(data)
+                    await asyncio.wait_for(websocket.send_bytes(data), timeout=2.0)
                     last_sequence = meta["sequence"]
                 except Exception:
                     break

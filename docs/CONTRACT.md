@@ -70,7 +70,7 @@ to replace an existing provisional calibration. This does not rewrite historical
 
 Receipt-time OpenCV reads are paced at reported FPS clamped to 5-30 (15 when
 unknown). No burst catch-up follows a read stall. Receipt-time capture samples
-at 5 fps by default (`LIVE_SAMPLE_FPS`, positive and at most 30). Capture keeps
+at 8 fps by default (`LIVE_SAMPLE_FPS`, positive and at most 30). Capture keeps
 reading intervening source frames at source pace. Only eight sampled frames are
 buffered; a full buffer replaces its oldest frame, and inference takes the newest
 available sample after a stall. Slow inference reduces the processed sample rate
@@ -85,3 +85,22 @@ warm-up caps the initial normalization multiplier at two. This is not a guarante
 against ID switches or a measured accuracy result.
 
 Live queue saturation no longer sets a fatal failure or exits detection. Replay keeps its 180-frame FIFO, source-time pacing, EOF draining and 60-second windows; it does not use live sampling or newest-frame replacement. Sampling may miss brief vehicle appearances; counting accuracy still needs same-window comparison.
+
+
+## Detection view I/O isolation (2026-12-01)
+A dedicated control thread polls focus and selected camera together every 1.5
+seconds. Inference reads cached state without HTTP; at replay EOF only, a fresh
+control snapshot is requested before exiting or switching. A separate thread
+owns its own HTTP session and sends measurements in FIFO order (16 pending
+payloads maximum, 5-second request timeout). This preserves crossing order and
+replay timestamps. Submission failures and queue overflow are logged, never
+retried with a fabricated new timestamp. After lost delivery, an invalid barrier
+is accepted before the next valid observation, resetting the alert baseline. Normal shutdown drains queued submissions with a timeout scaled to the pending
+request count. Replay EOF reports failure if a submission failed or did not drain. Slow HTTP must not stall frames.
+Receipt-time inference has no extra main-loop pacing penalty; capture sampling
+and latest-frame selection govern its rate. Shared JPEG write freshness permits
+8 seconds of jitter; live observation freshness still requires <=60 seconds.
+WebSocket sends time out after 2 seconds. Canvas permits one bitmap decode at a
+time with one latest pending blob; switched-camera bitmaps are closed without
+painting. Reconnect begins at 300 ms and backs off to 3 seconds, resetting on a
+successfully decoded frame.

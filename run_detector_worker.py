@@ -79,7 +79,7 @@ class MonotonicPacedReader:
         self.ended = False
         self.failure_reason = None
         self.live_sample_fps = float(live_sample_fps if live_sample_fps is not None
-                                     else os.getenv("LIVE_SAMPLE_FPS", "5")) if self.receipt_time else 5.0
+                                     else os.getenv("LIVE_SAMPLE_FPS", "8")) if self.receipt_time else 5.0
         if not math.isfinite(self.live_sample_fps) or not 0 < self.live_sample_fps <= 30:
             raise ValueError("LIVE_SAMPLE_FPS must be between 0 (exclusive) and 30")
         self.frame_queue = queue.Queue(maxsize=8 if self.receipt_time else 180)
@@ -466,11 +466,154 @@ def configure_cli_replay(source, recording_time, camera, session):
     return response.json()["stream_url"]
 
 
+class ControlPoller:
+    """Own the control HTTP session; inference only reads immutable snapshots."""
+    def __init__(self, camera_id, fixed=False, session_factory=None):
+        import requests
+        self.camera_id, self.fixed = camera_id, fixed
+        self.session_factory = session_factory or requests.Session
+        self._snapshot = None
+        self._lock = threading.Condition()
+        self._revision = 0
+        self._started = 0
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        session = self.session_factory()
+        try:
+            while not self._stop.is_set():
+                with self._lock:
+                    self._wake.clear()
+                    self._started += 1
+                    generation = self._started
+                try:
+                    focus, detection, managed = (None, None, False) if self.fixed else get_focus_state(session)
+                    paused = managed and detection is None
+                    active = (detection if managed else focus) or self.camera_id
+                    info = None if paused else get_camera_status(active, session)
+                    if not paused and info is None:
+                        self._wake.wait(1.5)
+                        continue
+                    if info is not None:
+                        self.camera_id = active
+                    with self._lock:
+                        self._snapshot = (active, info, paused)
+                        self._revision = generation
+                        self._lock.notify_all()
+                    self.ready.set()
+                except Exception:
+                    logger.exception("Control poll failed")
+                self._wake.wait(1.5)
+        finally:
+            session.close()
+
+    def snapshot(self):
+        with self._lock:
+            return self._snapshot
+
+    def refresh_at_eof(self):
+        # There are no more frames to render. Recheck focus/run retirement before exit.
+        with self._lock:
+            target = self._started + 1
+            self._wake.set()
+            if not self._lock.wait_for(lambda: self._revision >= target, timeout=5):
+                raise RuntimeError("Control state unavailable at replay EOF")
+            return self._snapshot
+
+    def close(self):
+        self._stop.set()
+        self._wake.set()
+        self.thread.join(timeout=5)
+
+
+class MeasurementSender:
+    """Serialize measurements off the inference thread without reordering crossings."""
+    def __init__(self, session_factory=None):
+        import requests
+        self.session_factory = session_factory or requests.Session
+        self.pending = queue.Queue(maxsize=16)
+        self.failed = threading.Event()
+        self._sequence = 0
+        self._gaps = {}
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def _key(payload):
+        return (payload.get("camera_id"), payload.get("is_replay"), payload.get("replay_run_id"))
+
+    def _mark_gap(self, sequence, payload):
+        with self._lock:
+            key = self._key(payload)
+            self._gaps.setdefault(key, set()).add(sequence)
+        self.failed.set()
+
+    def submit(self, payload):
+        payload = dict(payload)
+        with self._lock:
+            self._sequence += 1
+            sequence = self._sequence
+        try:
+            self.pending.put_nowait((sequence, payload))
+        except queue.Full:
+            self._mark_gap(sequence, payload)
+            logger.error("Measurement queue full; rejecting observation instead of blocking frames")
+
+    def _run(self):
+        session = self.session_factory()
+        try:
+            while not self._stop.is_set() or not self.pending.empty():
+                try:
+                    sequence, payload = self.pending.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                try:
+                    key = self._key(payload)
+                    with self._lock:
+                        gaps = {gap for gap in self._gaps.get(key, ()) if gap < sequence}
+                    if gaps and payload.get("validity", "valid") == "valid":
+                        # A lost invalid/low observation must not leave an old alert baseline armed.
+                        reset = dict(payload, timestamp=None, vehicle_count=0, flow_per_minute=0,
+                                     window_seconds=60, validity="invalid",
+                                     no_measurement_reason="measurement_delivery_interrupted")
+                        response = session.post(f"{API_BASE_URL}/api/measurements", json=reset, timeout=5)
+                        response.raise_for_status()
+                        with self._lock:
+                            self._gaps[key].difference_update(gaps)
+                            if not self._gaps[key]:
+                                del self._gaps[key]
+                    response = session.post(f"{API_BASE_URL}/api/measurements", json=payload, timeout=5)
+                    response.raise_for_status()
+                except Exception:
+                    self._mark_gap(sequence, payload)
+                    logger.exception("Background measurement submission failed")
+                finally:
+                    self.pending.task_done()
+        finally:
+            session.close()
+
+    def close(self):
+        self._stop.set()
+        # Drain replay's final complete window before a normal worker exit.
+        self.thread.join(timeout=(self.pending.qsize() + 1) * 11 + 1)
+        if self.thread.is_alive():
+            self.failed.set()
+            logger.error("Measurement sender did not drain before shutdown")
+        return not self.failed.is_set()
+
+
 class ObservationProcessor:
-    def __init__(self, camera_id, detector, session, timestamp_basis="source_observation", replay_run_id=None):
+    def __init__(self, camera_id, detector, session, timestamp_basis="source_observation", replay_run_id=None, *, sender=None):
         self.camera_id, self.detector, self.session = camera_id, detector, session
         self.timestamp_basis = timestamp_basis
         self.replay_run_id = replay_run_id
+        self.sender = sender
         self.window = ReceiptTimeWindow() if timestamp_basis == "system_received" else SourceWindow()
         self.last_sequence = None
         self.last_invalid = None
@@ -483,6 +626,9 @@ class ObservationProcessor:
                        timestamp_basis=("source_observation" if replay else self.timestamp_basis))
         if replay and self.replay_run_id is not None:
             payload["replay_run_id"] = self.replay_run_id
+        if self.sender is not None:
+            self.sender.submit(payload)
+            return
         response = self.session.post(f"{API_BASE_URL}/api/measurements", json=payload, timeout=5)
         response.raise_for_status()
 
@@ -574,6 +720,9 @@ def main():
     reader = None
     signature = None
     processor = None
+    poller = ControlPoller(camera_id, fixed=bool(args.source))
+    sender = MeasurementSender()
+    replay_completed = False
     next_focus_check = 0
     last_packet_at = time.monotonic()
     next_frame_time = time.monotonic()
@@ -581,23 +730,19 @@ def main():
         while True:
             now = time.monotonic()
             if now >= next_focus_check:
-                next_focus_check = now + (0.2 if reader is None else 0.5)
-                if not args.source:
-                    focus_id, detection_id, managed = get_focus_state(session)
-                    if managed and detection_id is None:
-                        if reader is not None:
-                            reader.stop()
-                            clear_frame(camera_id)
-                            reader = None
-                            signature = None
-                            processor = None
-                        time.sleep(0.05)
-                        next_frame_time = time.monotonic()
-                        continue
-                    active_id = (detection_id if managed else focus_id) or camera_id
-                else:
-                    active_id = camera_id
-                info = get_camera_status(active_id, session)
+                next_focus_check = now + 0.1
+                snapshot = poller.snapshot()
+                active_id, info, paused = snapshot if snapshot else (camera_id, None, False)
+                if paused:
+                    if reader is not None:
+                        reader.stop()
+                        clear_frame(camera_id)
+                        reader = None
+                        signature = None
+                        processor = None
+                    time.sleep(0.05)
+                    next_frame_time = time.monotonic()
+                    continue
                 if info:
                     if registered_replay and (
                         not info.get("is_replay")
@@ -618,7 +763,7 @@ def main():
                         camera_id = active_id
                         receipt_time = args.receipt_time and not replay
                         reader = create_source_reader(source, local, replay, recording, adapter, args.hls_pdt, receipt_time)
-                        if not replay and not isinstance(reader, HLSSegmentReader):
+                        if not replay and not receipt_time and not isinstance(reader, HLSSegmentReader):
                             for _ in range(30):
                                 if reader.frame_queue.qsize() >= 8:
                                     break
@@ -627,7 +772,7 @@ def main():
                         if hasattr(detector, "tracker"):
                             detector.tracker.adaptive = receipt_time
                         processor = ObservationProcessor(camera_id, detector, session,
-                            "system_received" if receipt_time else "source_observation", info.get("replay_run_id"))
+                            "system_received" if receipt_time else "source_observation", info.get("replay_run_id"), sender=sender)
                         signature = new_signature
                         last_packet_at = time.monotonic()
                         next_frame_time = time.monotonic()
@@ -641,10 +786,10 @@ def main():
                     last_packet_at = time.monotonic()
                     processor.process(packet)
                 elif reader.ended and reader.is_replay:
-                    if not args.source:
-                        selected_id = get_active_focus_camera_id(session) or camera_id
-                        selected = get_camera_status(selected_id, session)
-                        if selected_id != camera_id or (
+                    snapshot = poller.refresh_at_eof()
+                    if snapshot:
+                        selected_id, selected, paused = snapshot
+                        if paused or selected_id != camera_id or (
                             selected and selected.get("replay_run_id") != processor.replay_run_id
                         ):
                             next_focus_check = 0
@@ -655,7 +800,8 @@ def main():
                         raise RuntimeError(failure)
                     if not processor.completed_windows:
                         processor.invalid("replay_ended", True)
-                    logger.info("Replay completed with %s full measurement windows", processor.completed_windows)
+                    logger.info("Replay queued %s full measurement windows; draining submissions", processor.completed_windows)
+                    replay_completed = True
                     break
                 elif time.monotonic() - last_packet_at > (35 if isinstance(reader, HLSSegmentReader) else (15 if not reader.is_replay else 5)):
                     processor.invalid("source_frames_unavailable", reader.is_replay)
@@ -663,6 +809,8 @@ def main():
                 logger.exception("Measurement submission failed")
                 processor.window.reset()
 
+            if getattr(reader, "receipt_time", False) or (args.receipt_time and not reader.is_replay):
+                continue
             if not reader.is_replay and not isinstance(reader, HLSSegmentReader):
                 interval = 1.0 / getattr(reader, "target_fps", 15.0)
                 qsize = reader.frame_queue.qsize()
@@ -684,7 +832,11 @@ def main():
         if reader:
             reader.stop()
         clear_frame(camera_id)
+        poller.close()
+        submitted = sender.close()
         session.close()
+        if replay_completed and not submitted:
+            raise RuntimeError("Replay measurement submission failed")
 
 
 if __name__ == "__main__":

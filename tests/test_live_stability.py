@@ -60,7 +60,7 @@ def test_live_sampling_stays_paced_bounded_and_fresh(monkeypatch, fps, expected,
     monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda:clock.now, sleep=sleep))
     monkeypatch.setattr(worker, 'datetime', ClockDateTime)
     monkeypatch.setattr(worker.threading.Thread, 'start', lambda _: None)
-    reader = worker.MonotonicPacedReader('fixture', receipt_time=True)
+    reader = worker.MonotonicPacedReader('fixture', receipt_time=True, live_sample_fps=5)
     assert reader.frame_queue.maxsize == 8
     original_put = reader.frame_queue.put_nowait
     def put(packet):

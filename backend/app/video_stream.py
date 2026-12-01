@@ -33,7 +33,7 @@ def frame_metadata(camera_id):
         meta = json.loads(path.with_suffix(".json").read_text())
         if not meta.get("usable") or not path.is_file():
             return None
-        if not 0 <= time.time() - meta["written_at"] <= 4:
+        if not 0 <= time.time() - meta["written_at"] <= 8:
             return None
         observed = datetime.fromisoformat(meta["observed_at"])
         if observed.tzinfo is None:
@@ -58,7 +58,7 @@ class VideoStreamManager:
     def _get_shm_path(self, camera_id):
         return get_shm_frame_path(camera_id)
 
-    def has_active_stream(self, camera_id, timeout_seconds=4.0):
+    def has_active_stream(self, camera_id, timeout_seconds=8.0):
         meta = frame_metadata(camera_id)
         return bool(meta and time.time() - meta["written_at"] <= timeout_seconds)
 
