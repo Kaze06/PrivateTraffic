@@ -2,9 +2,11 @@ import json
 import logging
 from pathlib import Path
 from typing import List, Dict, Any
+from types import SimpleNamespace
 from sqlalchemy.orm import Session
 from app.config import JSON_511MN_PATH, PILOT_CAMERAS_PATH, BASE_DIR
 from app.models import CameraSourceModel
+from app.health_monitor import calibration_valid
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +38,24 @@ def load_pilot_codes() -> Dict[str, Dict[str, Any]]:
     return {item["camera_code"]: item for item in data if "camera_code" in item}
 
 def initialize_camera_database(db: Session) -> int:
+    pilot_map = load_pilot_codes()
     if db.query(CameraSourceModel).count() > 0:
+        for code, config in pilot_map.items():
+            calibration = {key: config.get(key) for key in
+                           ("calibration_t1", "calibration_t2", "calibration_note")}
+            try:
+                valid = calibration_valid(SimpleNamespace(**calibration))
+            except (TypeError, ValueError):
+                valid = False
+            if not valid:
+                continue
+            for camera in db.query(CameraSourceModel).filter_by(camera_code=code):
+                missing = (camera.calibration_t1 is None or camera.calibration_t2 is None
+                           or not (camera.calibration_note or "").strip())
+                if missing:
+                    for key, value in calibration.items():
+                        setattr(camera, key, value)
+        db.commit()
         return db.query(CameraSourceModel).count()
 
     try:
@@ -47,7 +66,6 @@ def initialize_camera_database(db: Session) -> int:
         return 0
 
     features = data.get("data", {}).get("mapFeaturesQuery", {}).get("mapFeatures", [])
-    pilot_map = load_pilot_codes()
     cameras_to_create = []
 
     for item in features:

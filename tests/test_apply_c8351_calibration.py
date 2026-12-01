@@ -17,9 +17,9 @@ from app.health_monitor import calibration_valid, traffic_level_for
 from apply_camera_calibration import CalibrationUpdateError, apply_camera_calibration
 
 
-def test_new_camera_database_seeds_c8351_only(tmp_path, monkeypatch):
+def test_new_camera_database_keeps_nonpilot_uncalibrated(tmp_path, monkeypatch):
     features = []
-    for code, uri in (("C8351", "camera/507269"), ("C631", "camera/other")):
+    for code, uri in (("C8351", "camera/507269"), ("UNCONFIGURED", "camera/other")):
         features.append({
             "uri": uri, "title": f"Road: {code}",
             "features": [{"geometry": {"coordinates": [-93.0, 45.0]}}],

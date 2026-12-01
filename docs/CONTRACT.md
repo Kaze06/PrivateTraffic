@@ -41,3 +41,19 @@ CLI replay registers recording_time and replay mode through POST /api/cameras/up
 
 ## Opt-in HLS source clock
 Use --hls-pdt with --trust-hls-source-clock only after the provider confirms per-segment PDT means the first displayed video sample's UTC observation time. The segment-aware reader binds exact segment bytes and frame PTS to that anchor. Supported layout and source evidence are in SOURCE_TIMING.md. The custom --timestamp-adapter and replay entry points remain unchanged. HLS batch silence is detected after 35 seconds to accommodate supported segments up to 30 seconds; per-observation freshness remains <=60 seconds.
+
+## Pilot calibration defaults (2026-12-01)
+C631, C825 and C1628 use provisional T1=33 and T2=142 vehicles/min, borrowed
+from the C8351 scale, not from measurements on those three roads. Their config
+notes record this limitation; replace these defaults after collecting labelled
+60-second samples. C8351's existing thresholds and evidence note are unchanged.
+Startup fills missing thresholds or blank notes on existing configured pilot
+rows as a complete calibration tuple. Valid custom calibrations, non-pilot
+rows, source URLs and historical measurements are preserved. Restart the API
+from this branch to backfill an existing database; do not delete the database.
+
+For an explicit replacement of all configured calibrations:
+`python python_code/apply_camera_calibration.py --database PATH --pilot-config pilot_cameras.json --all`
+This operation is atomic and overwrites selected custom thresholds deliberately.
+The default invocation still applies C8351 only; `--camera-code` remains supported.
+Startup backfill is the preferred option when custom thresholds must be retained.
