@@ -1,0 +1,10 @@
+tests/ export-ignore
+docs/ export-ignore
+artifacts/ export-ignore
+python_code/ export-ignore
+AGENTS.md export-ignore
+pytest.ini export-ignore
+requirements-dev.txt export-ignore
+seed_mock_data.py export-ignore
+.gitattributes export-ignore
+.gitignore export-ignore

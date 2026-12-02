@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest
+httpx
+imageio-ffmpeg>=0.8.1,<1
