@@ -490,3 +490,10 @@ body {
   .list-section { max-height: 320px; overflow-y: auto; }
   details, details label, details input, details button, #upload-msg { font-size: .875rem !important; }
 }
+
+.upload-duration-hint {
+  margin: 6px 0 0;
+  color: #475569;
+  font-size: .75rem;
+  line-height: 1.5;
+}

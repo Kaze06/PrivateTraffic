@@ -126,7 +126,8 @@
           <div>
             <label style="display: block; font-size: 0.68rem; color: #64748b;">Select Local MP4 Clip:</label>
             <input type="file" id="upload-video-file" accept="video/mp4,video/x-m4v,video/*" style="font-size: 0.72rem;"
-              required />
+              aria-describedby="upload-duration-hint" required />
+            <p id="upload-duration-hint" class="upload-duration-hint">Upload a recording longer than 1 minute (at least 65 seconds recommended). COUNT and FLOW require a complete 60-second counting window.</p>
           </div>
           <button type="submit" id="btn-submit-replay"
             style="padding: 5px 8px; font-size: 0.75rem; background: #0f172a; color: white; border: none; border-radius: 4px; cursor: pointer;">
@@ -140,7 +141,7 @@
             Purge All Backups & Reset to Live
           </button>
         </div>
-        <div id="upload-msg" style="font-size: 0.7rem; margin-top: 6px;"></div>
+        <div id="upload-msg" role="status" aria-live="polite" style="font-size: 0.7rem; margin-top: 6px;"></div>
       </details>
     </div>
 

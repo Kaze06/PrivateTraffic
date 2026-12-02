@@ -364,6 +364,36 @@ function renderStatusData(data) {
   }
 }
 
+function readReplayDuration(file) {
+  return new Promise((resolve) => {
+    const video = document.createElement("video");
+    let objectUrl = null;
+    const finish = (duration) => {
+      clearTimeout(timer);
+      video.onloadedmetadata = null;
+      video.onerror = null;
+      video.removeAttribute("src");
+      video.load();
+      if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
+      resolve(Number.isFinite(duration) && duration >= 0 ? duration : null);
+    };
+    const timer = setTimeout(() => finish(null), 8000);
+    video.preload = "metadata";
+    video.onloadedmetadata = () => finish(video.duration);
+    video.onerror = () => finish(null);
+    try {
+      objectUrl = URL.createObjectURL(file);
+      video.src = objectUrl;
+    } catch (error) {
+      finish(null);
+    }
+  });
+}
+
+function shortReplayMessage(duration) {
+  return `This clip is ${duration.toFixed(1)}s long. A video shorter than 1 minute cannot produce a complete 60-second count. Choose a recording longer than 1 minute (at least 65 seconds recommended).`;
+}
+
 function setDetectionNotice(title, detail) {
   document.getElementById("cv-notice-title").textContent = title;
   document.getElementById("cv-notice-detail").textContent = detail;
@@ -465,7 +495,7 @@ async function updateDetectionStatus(cameraId) {
     } else if (status.state === "failed") {
       setDetectionNotice("Vehicle detection stopped", status.detail || `The detector exited with code ${status.exit_code}.`);
     } else if (status.state === "completed") {
-      setDetectionNotice("Recording analysis finished", "Only complete 60-second windows produce counts. Switch to Raw video to play the recording again.");
+      setDetectionNotice("Recording analysis finished", "Only complete 60-second windows produce COUNT and FLOW. Upload a recording longer than 1 minute (at least 65 seconds recommended) to obtain a complete counting window. Switch to Raw video to play this recording again.");
       clearInterval(detectionStatusTimer);
       detectionStatusTimer = null;
     } else if (status.state === "idle") {
@@ -646,6 +676,29 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const uploadForm = document.getElementById("replay-upload-form");
   if (uploadForm) {
+    const replayFileInput = document.getElementById("upload-video-file");
+    const durationChecks = new WeakMap();
+    const checkDuration = (file) => {
+      if (!durationChecks.has(file)) durationChecks.set(file, readReplayDuration(file));
+      return durationChecks.get(file);
+    };
+    replayFileInput.addEventListener("change", async () => {
+      const file = replayFileInput.files[0];
+      const msgEl = document.getElementById("upload-msg");
+      if (!file) {
+        msgEl.textContent = "";
+        return;
+      }
+      msgEl.style.color = "#2563eb";
+      msgEl.textContent = "Checking clip duration...";
+      const duration = await checkDuration(file);
+      if (replayFileInput.files[0] !== file) return;
+      const tooShort = duration !== null && duration < 60;
+      msgEl.style.color = tooShort ? "#dc2626" : "#475569";
+      msgEl.textContent = tooShort ? shortReplayMessage(duration)
+        : (duration === null ? "Duration unavailable. You can upload this clip for analysis."
+          : `Clip duration: ${duration.toFixed(1)}s. Ready to upload.`);
+    });
     uploadForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const codeInput = document.getElementById("upload-cam-code");
@@ -657,6 +710,14 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
+      const selectedFile = fileInput.files[0];
+      const duration = await checkDuration(selectedFile);
+      if (fileInput.files[0] !== selectedFile) return;
+      if (duration !== null && duration < 60) {
+        msgEl.style.color = "#dc2626";
+        msgEl.textContent = shortReplayMessage(duration);
+        return;
+      }
       const camCode = codeInput.value.trim();
       const formData = new FormData();
       formData.append("camera_code", camCode);
@@ -669,7 +730,7 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         formData.append("recording_time", new Date(recordingTime).toISOString());
       }
-      formData.append("video_file", fileInput.files[0]);
+      formData.append("video_file", selectedFile);
 
       if (msgEl) {
         msgEl.style.color = "#2563eb";
