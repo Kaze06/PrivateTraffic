@@ -3,19 +3,28 @@
     "camera_code": "C631",
     "title": "I-35W: I-35W SB @ Johnson St",
     "stream_url": "https://video.dot.state.mn.us/public/C631.stream/playlist.m3u8",
-    "is_default": true
+    "is_default": true,
+    "calibration_t1": 10,
+    "calibration_t2": 135,
+    "calibration_note": "User-provided measured thresholds, 2026-12-01: T1=10, T2=135 vehicles/min for C631. Raw calibration samples were not supplied with this update."
   },
   {
     "camera_code": "C825",
     "title": "I-94: I-94 SB @ 7th St",
     "stream_url": "https://video.dot.state.mn.us/public/C825.stream/playlist.m3u8",
-    "is_default": false
+    "is_default": false,
+    "calibration_t1": 15,
+    "calibration_t2": 146,
+    "calibration_note": "User-provided measured thresholds, 2026-12-01: T1=15, T2=146 vehicles/min for C825. Raw calibration samples were not supplied with this update."
   },
   {
     "camera_code": "C1628",
     "title": "I-35W: I-35W NB @ Washington Ave",
     "stream_url": "https://video.dot.state.mn.us/public/C1628.stream/playlist.m3u8",
-    "is_default": false
+    "is_default": false,
+    "calibration_t1": 28,
+    "calibration_t2": 170,
+    "calibration_note": "User-provided measured thresholds, 2026-12-01: T1=28, T2=170 vehicles/min for C1628. Raw calibration samples were not supplied with this update."
   },
   {
     "camera_code": "C8351",

@@ -20,6 +20,7 @@ class CameraSourceModel(Base):
     calibration_t2 = Column(Float, nullable=True)
     calibration_note = Column(String, nullable=True)
     recording_time = Column(DateTime, nullable=True)
+    replay_run_id = Column(String, nullable=True)
     permission_reference = Column(String, nullable=True)
 
 class TrafficMeasurementModel(Base):
@@ -36,6 +37,8 @@ class TrafficMeasurementModel(Base):
     window_seconds = Column(Float, default=60.0, nullable=False)
     validity = Column(String, default="valid", nullable=False)
     no_measurement_reason = Column(String, nullable=True)
+    timestamp_basis = Column(String, nullable=False, default="source_observation")
+    replay_run_id = Column(String, nullable=True)
 
 Index("ix_camera_timestamp", TrafficMeasurementModel.camera_id, TrafficMeasurementModel.timestamp)
 

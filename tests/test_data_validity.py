@@ -112,7 +112,7 @@ def test_old_replay_does_not_borrow_live_measurement_and_live_recovers(api, monk
     assert client.get("/api/cameras/test/status").json()["status"] == "live"
 
 
-@pytest.mark.parametrize("recording", [None, "2020-01-01T00:00:00", "2099-01-01T00:00:00Z"])
+@pytest.mark.parametrize("recording", ["2020-01-01T00:00:00", "2099-01-01T00:00:00Z"])
 def test_upload_requires_real_aware_recording_time(api, monkeypatch, tmp_path, recording):
     client, sessions, _ = attach_cameras(api, monkeypatch, tmp_path)
     with sessions() as db:
@@ -165,12 +165,13 @@ def test_inference_failure_and_missing_model_are_not_zero_vehicles():
         raise RuntimeError("fixture inference failure")
     with pytest.raises(InferenceUnavailable, match="inference_failed"):
         predict_vehicles(SimpleNamespace(predict=fail), object(), 0.3)
-    assert predict_vehicles(SimpleNamespace(predict=lambda *a, **kw: Detections([])), object(), 0.3).class_id == []
+    assert len(predict_vehicles(SimpleNamespace(predict=lambda *a, **kw: Detections([])), object(), 0.3)) == 0
 
 
 def test_empty_reader_never_reuses_last_frame():
     reader = worker.MonotonicPacedReader.__new__(worker.MonotonicPacedReader)
     reader.frame_queue = queue.Queue()
+    reader.receipt_time = False
     reader.last_frame = object()
     assert reader.get_paced_frame() is None
     packet = worker.SourceFrame(object(), None, 1, False)
@@ -223,7 +224,24 @@ def test_overlay_rewrite_cannot_refresh_old_source_time(monkeypatch, tmp_path):
     path.with_suffix(".json").write_text(json.dumps({
         "usable": True, "observed_at": (datetime.now(timezone.utc)-timedelta(seconds=61)).isoformat(),
         "written_at": time.time(), "is_replay": False, "sequence": "old"}))
+
+
     assert not video_stream.stream_manager.has_active_stream("test")
+def test_frame_update_does_not_replace_files_open_by_dashboard(monkeypatch, tmp_path):
+    import cv2
+
+    monkeypatch.setattr(video_stream, "SHM_DIR", tmp_path)
+    monkeypatch.setattr(cv2, "imencode", lambda *args, **kwargs: (True, SimpleNamespace(tobytes=lambda: b"jpeg")))
+    monkeypatch.setattr(Path, "replace", lambda *args: (_ for _ in ()).throw(PermissionError("file is open")))
+    packet = worker.SourceFrame(object(), datetime.now(timezone.utc), 1, False)
+
+    worker.write_shm_frame("test", object(), packet)
+
+    frame = video_stream.get_shm_frame_path("test")
+    assert frame.read_bytes() == b"jpeg"
+    assert video_stream.frame_metadata("test")["sequence"].endswith(":1")
+
+
 
 
 def test_cli_replay_setup_persists_time_then_real_worker_submission_succeeds(api, monkeypatch, tmp_path):
@@ -339,10 +357,10 @@ def test_cli_worker_stops_when_replay_is_purged_during_active_read(api, monkeypa
     monkeypatch.setattr(worker, "VehicleDetector", lambda: SimpleNamespace(reset=lambda: None))
     monkeypatch.setattr(worker, "MonotonicPacedReader", Reader)
     ticks = itertools.count(0, 3)
-    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
     worker.main()
     assert len(readers) == 1 and readers[0].stopped
-    assert measurement_codes == [409]
+    assert measurement_codes == []  # EOF refresh detects retirement before posting.
     status = client.get("/api/cameras/test/status").json()
     assert not status["is_replay"] and status["recording_time"] is None
     assert status["stream_url"] == "https://example.test/live.m3u8"

@@ -7,8 +7,20 @@ from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-# All producers/consumers share this configurable directory; tests use isolated paths.
-SHM_DIR = Path(os.environ.get("FRAME_DIR", str(Path(tempfile.gettempdir()) / "private-traffic-frames")))
+FRAME_ROOT = Path(os.environ.get("FRAME_DIR", str(Path(tempfile.gettempdir()) / "private-traffic-frames")))
+SHM_DIR = FRAME_ROOT
+
+
+def configure_worker_frame_dir(instance_id=None):
+    """Give each API process its managed worker an isolated frame directory."""
+    global SHM_DIR
+    configured_dir = os.environ.get("FRAME_DIR")
+    if configured_dir:
+        SHM_DIR = Path(configured_dir)
+    else:
+        SHM_DIR = FRAME_ROOT / str(instance_id or os.getpid())
+    SHM_DIR.mkdir(parents=True, exist_ok=True)
+    return SHM_DIR
 
 
 def get_shm_frame_path(camera_id):
@@ -21,7 +33,7 @@ def frame_metadata(camera_id):
         meta = json.loads(path.with_suffix(".json").read_text())
         if not meta.get("usable") or not path.is_file():
             return None
-        if not 0 <= time.time() - meta["written_at"] <= 4:
+        if not 0 <= time.time() - meta["written_at"] <= 8:
             return None
         observed = datetime.fromisoformat(meta["observed_at"])
         if observed.tzinfo is None:
@@ -36,14 +48,17 @@ def frame_metadata(camera_id):
 def clear_frame(camera_id):
     path = get_shm_frame_path(camera_id)
     for target in (path, path.with_suffix(".json")):
-        target.unlink(missing_ok=True)
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class VideoStreamManager:
     def _get_shm_path(self, camera_id):
         return get_shm_frame_path(camera_id)
 
-    def has_active_stream(self, camera_id, timeout_seconds=4.0):
+    def has_active_stream(self, camera_id, timeout_seconds=8.0):
         meta = frame_metadata(camera_id)
         return bool(meta and time.time() - meta["written_at"] <= timeout_seconds)
 

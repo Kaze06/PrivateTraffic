@@ -236,6 +236,7 @@ body {
   left: 0;
   width: 100%;
   height: 100%;
+  object-fit: contain;
   pointer-events: none;
   z-index: 3;
 }
@@ -423,8 +424,56 @@ body {
 .alert-controls button { min-height: 40px; padding: 8px 12px; border: 1px solid #475569; border-radius: 4px; background: #1e293b; color: white; font: inherit; cursor: pointer; }
 .alert-controls button:disabled { opacity: .5; cursor: default; }
 #alert-state { margin: 10px 0 6px; font-weight: 600; color: #334155; }
-#alert-events { padding-left: 20px; margin-top: 10px; max-height: 180px; overflow: auto; }
-#alert-events li { margin: 6px 0; line-height: 1.5; }
+#alert-events {
+  list-style: none;
+  padding-left: 0;
+  margin-top: 10px;
+  max-height: 200px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+#alert-events li.alert-empty {
+  color: #64748b;
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+#alert-events li.alert-event-item {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-left: 4px solid #dc2626;
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.alert-event-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.alert-badge {
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.alert-event-main {
+  color: #991b1b;
+  font-size: 0.88rem;
+  font-weight: 700;
+  word-break: break-all;
+}
+.alert-event-time {
+  color: #7f1d1d;
+  font-size: 0.72rem;
+  margin-top: 4px;
+  opacity: 0.85;
+}
 .measurement-note { font-size: .8125rem; line-height: 1.5; }
 #val-level { font-size: 1rem; overflow-wrap: anywhere; }
 #upload-recording-time { width: 100%; padding: 8px; font: inherit; }
@@ -440,4 +489,11 @@ body {
   .custom-video-controls { gap: 8px; }
   .list-section { max-height: 320px; overflow-y: auto; }
   details, details label, details input, details button, #upload-msg { font-size: .875rem !important; }
+}
+
+.upload-duration-hint {
+  margin: 6px 0 0;
+  color: #475569;
+  font-size: .75rem;
+  line-height: 1.5;
 }

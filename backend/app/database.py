@@ -27,11 +27,14 @@ def initialize_schema(bind=engine):
             "calibration_t1": "FLOAT", "calibration_t2": "FLOAT",
             "calibration_note": "VARCHAR", "recording_time": "DATETIME",
             "permission_reference": "VARCHAR", "original_stream_url": "VARCHAR",
+            "replay_run_id": "VARCHAR",
         },
         "traffic_measurements": {
             "window_seconds": "FLOAT NOT NULL DEFAULT 60",
             "validity": "VARCHAR NOT NULL DEFAULT 'valid'",
             "no_measurement_reason": "VARCHAR",
+            "timestamp_basis": "VARCHAR NOT NULL DEFAULT 'source_observation'",
+            "replay_run_id": "VARCHAR",
         },
         "alert_rules": {
             "session_id": "VARCHAR", "last_seen_at": "DATETIME",

@@ -1,5 +1,19 @@
 # Integration and review evidence
 
+## Detection view auto-start (2026-11-26)
+
+Detection view calls the backend lifecycle API, which checks dependencies, starts one `--receipt-time` worker, reuses it on repeated starts, follows camera changes through active focus, and stops it on Raw video or API shutdown. API tests cover process reuse, selected-camera focus, live-source validation, missing packages, worker error detail, running/failed states and stop. Full suite: **158 passed**, with 13 existing Starlette/httpx deprecation warnings.
+
+Desktop and 390px mobile browser checks used mocked detection start/status/stop responses. They confirmed one start on entering Detection view, status feedback, one stop on returning to Raw video, no browser errors and no horizontal overflow. Screenshots: `artifacts/detection-autostart-desktop.png` and `artifacts/detection-autostart-mobile.png`. These checks did not start the detector or connect to a live feed; RF-DETR model loading and pilot camera behavior still need an on-device run.
+
+The preview runtime was then checked directly: its Python environment is missing `torch`, `torchvision`, `rfdetr` and `supervision`. Starting the worker directly reproduces `ModuleNotFoundError: No module named 'torch'`. The API now reports missing packages before spawning a worker; a browser check against the running preview confirms the error appears in Detection view without launching a process or opening a camera feed. Screenshot: `artifacts/detection-missing-deps-mobile.png`.
+
+## Receipt-time live mode (2026-11-26)
+
+Branch `feat/live-receipt-time-counting` adds an opt-in live worker mode that timestamps frames when read, maintains a trailing 60-second distinct-track set, and submits normalized flow every 5 seconds. Source-observation and replay modes retain their 60-second count contract. The selected time basis is persisted and shown on the dashboard.
+
+The original receipt-time browser screenshots use one synthetic API measurement in the isolated preview database: `artifacts/receipt-time-desktop.png` and `artifacts/receipt-time-mobile.png`. Actual pilot count accuracy, feed-to-display delay and threshold-to-alert timing remain to be measured.
+
 ## Measurement and tracking integration (2026-11-23)
 
 The integration retains the measurement branch's default tracker and source-time worker. The offline evaluator exposes the adaptive tracker for same-recording comparison. Default `python -m pytest -q` now covers both test directories: 148 passed, 13 dependency deprecation warnings. The new regression covers single-frame suppression, reacquisition after a missed frame, small-box rejection and counting the same visible track in separate windows. The original labeled recordings were unavailable in this checkout, so no comparative accuracy result was obtained and the dashboard default was not switched.

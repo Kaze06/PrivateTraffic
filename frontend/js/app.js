@@ -8,7 +8,10 @@ let currentCameraId = null;
 let currentStatusTimer = null;
 let hlsInstance = null;
 let augmentedWs = null;
+let augmentedWsReconnectTimer = null;
 let currentVideoMode = "raw";
+let detectionStatusTimer = null;
+let detectionTerminalState = null;
 
 function getFollowedList() {
   try {
@@ -45,7 +48,7 @@ function initMap() {
   resetControl.onAdd = function () {
     const div = L.DomUtil.create("div", "leaflet-bar leaflet-control");
     div.innerHTML = '<a href="#" title="Reset Map View" role="button" style="display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:bold;cursor:pointer;background:#fff;text-decoration:none;color:#333;width:30px;height:30px;line-height:30px;">⟲</a>';
-    
+
     L.DomEvent.disableClickPropagation(div);
     L.DomEvent.disableScrollPropagation(div);
 
@@ -71,7 +74,7 @@ function formatIso(isoString) {
   }
 }
 
-async function loadCameras() {
+async function loadCameras(selectDefault = true) {
   try {
     const res = await fetch("/api/cameras");
     if (!res.ok) throw new Error("Failed to load camera sources");
@@ -91,8 +94,8 @@ async function loadCameras() {
     }
 
     const pilotCam = allCameras.find(c => c.is_default) || allCameras.find(c => c.is_pilot) || allCameras[0];
-    if (pilotCam) {
-      selectCamera(pilotCam.id, false);
+    if (pilotCam && selectDefault) {
+      await selectCamera(pilotCam.id, false);
     }
   } catch (err) {
     document.getElementById("camera-list").innerText = "Failed loading cameras.";
@@ -181,7 +184,7 @@ async function selectCamera(camId, panTo = true) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ camera_id: camId })
     });
-  } catch (e) {}
+  } catch (e) { }
 
   const followBtn = document.getElementById("btn-toggle-follow");
   if (followBtn) {
@@ -222,8 +225,10 @@ async function fetchAndUpdateStatus() {
   } catch (e) {
     if (requestedCamera !== currentCameraId) return;
     const camera = allCameras.find(c => c.id === requestedCamera);
-    renderStatusData({camera_title: camera ? camera.title : "Selected location", status: "unavailable",
-      no_measurement_reason: "Cannot reach source status. Waiting to reconnect."});
+    renderStatusData({
+      camera_title: camera ? camera.title : "Selected location", status: "unavailable",
+      no_measurement_reason: "Cannot reach source status. Waiting to reconnect."
+    });
   }
 }
 
@@ -234,6 +239,9 @@ function measurementReasonText(reason) {
     source_observation_unavailable: "Waiting for the first valid measurement.",
     source_observation_not_fresh: "The latest measurement is out of date. Waiting for a fresh observation.",
     replay_media_timestamp_not_increasing: "Replay timing stopped advancing. Measurements are paused.",
+    replay_ended: "The recording ended before a complete 60-second count could be produced.",
+    replay_open_failed: "The recording could not be opened. Upload a playable MP4 and try again.",
+    replay_decode_failed: "The recording contains no decodable video frames.",
     live_capture_timestamp_unavailable: "Live video has no usable capture time. Measurements are paused.",
     source_timestamp_unavailable: "The observation time is unavailable. Measurements are paused.",
     source_timestamp_not_increasing: "Video timing stopped advancing. Waiting for a new observation.",
@@ -331,6 +339,14 @@ function renderStatusData(data) {
 
   const measTimeEl = document.getElementById("val-updated");
   measTimeEl.innerText = `Measurement Time: ${formatIso(data.measurement_time)}`;
+  const timeBasisNote = document.getElementById("timestamp-basis-note");
+  const usesReceiptTime = data.timestamp_basis === "system_received";
+  document.getElementById("count-label").textContent = usesReceiptTime && data.measurement_window_seconds
+    ? `Count (last ${Math.round(data.measurement_window_seconds)}s)` : "Count";
+  timeBasisNote.hidden = !usesReceiptTime;
+  timeBasisNote.textContent = usesReceiptTime
+    ? "Time basis: system received the video frame; source video delay is unknown."
+    : "";
   if (data.status === "stale") {
     measTimeEl.classList.add("stale-warning");
   } else {
@@ -348,6 +364,182 @@ function renderStatusData(data) {
   }
 }
 
+function readReplayDuration(file) {
+  return new Promise((resolve) => {
+    const video = document.createElement("video");
+    let objectUrl = null;
+    const finish = (duration) => {
+      clearTimeout(timer);
+      video.onloadedmetadata = null;
+      video.onerror = null;
+      video.removeAttribute("src");
+      video.load();
+      if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
+      resolve(Number.isFinite(duration) && duration >= 0 ? duration : null);
+    };
+    const timer = setTimeout(() => finish(null), 8000);
+    video.preload = "metadata";
+    video.onloadedmetadata = () => finish(video.duration);
+    video.onerror = () => finish(null);
+    try {
+      objectUrl = URL.createObjectURL(file);
+      video.src = objectUrl;
+    } catch (error) {
+      finish(null);
+    }
+  });
+}
+
+function shortReplayMessage(duration) {
+  return `This clip is ${duration.toFixed(1)}s long. A video shorter than 1 minute cannot produce a complete 60-second count. Choose a recording longer than 1 minute (at least 65 seconds recommended).`;
+}
+
+function setDetectionNotice(title, detail) {
+  document.getElementById("cv-notice-title").textContent = title;
+  document.getElementById("cv-notice-detail").textContent = detail;
+  document.getElementById("cv-offline-notice").style.display = "flex";
+}
+
+function clearDetectionWs() {
+  if (augmentedWsReconnectTimer) {
+    clearTimeout(augmentedWsReconnectTimer);
+    augmentedWsReconnectTimer = null;
+  }
+  if (augmentedWs) {
+    const ws = augmentedWs;
+    augmentedWs = null;
+    ws.close();
+  }
+}
+
+function connectDetectionWs(cameraId, reconnectDelay = 300) {
+  if (currentVideoMode !== "augmented" || cameraId !== currentCameraId) return;
+  clearDetectionWs();
+  const overlayCanvas = document.getElementById("detection-overlay-canvas");
+  const cvOfflineNotice = document.getElementById("cv-offline-notice");
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${protocol}//${location.host}/api/cameras/${encodeURIComponent(cameraId)}/ws`;
+  const ws = new WebSocket(wsUrl);
+  augmentedWs = ws;
+  ws.binaryType = "blob";
+
+  const ctx = overlayCanvas.getContext("2d");
+  let isDecoding = false;
+  let pendingBlob = null;
+  const isCurrent = () => ws === augmentedWs && currentVideoMode === "augmented" && cameraId === currentCameraId;
+  const decodeLatest = async () => {
+    if (isDecoding) return;
+    isDecoding = true;
+    try {
+      while (pendingBlob && isCurrent()) {
+        const blob = pendingBlob;
+        pendingBlob = null;
+        try {
+          const bmp = await createImageBitmap(blob);
+          try {
+            if (isCurrent()) {
+              reconnectDelay = 300;
+              cvOfflineNotice.style.display = "none";
+              ctx.drawImage(bmp, 0, 0, overlayCanvas.width, overlayCanvas.height);
+            }
+          } finally {
+            bmp.close();
+          }
+        } catch (e) { }
+      }
+    } finally {
+      pendingBlob = null;
+      isDecoding = false;
+    }
+  };
+  ws.onmessage = (evt) => {
+    if (!isCurrent()) return;
+    pendingBlob = evt.data;
+    void decodeLatest();
+  };
+
+  ws.onclose = () => {
+    pendingBlob = null;
+    if (ws !== augmentedWs) return;
+    augmentedWs = null;
+    if (
+      currentVideoMode === "augmented"
+      && cameraId === currentCameraId
+      && detectionTerminalState !== "completed"
+      && detectionTerminalState !== "failed"
+    ) {
+      augmentedWsReconnectTimer = setTimeout(() => connectDetectionWs(cameraId, Math.min(reconnectDelay * 2, 3000)), reconnectDelay);
+    }
+  };
+}
+
+async function updateDetectionStatus(cameraId) {
+  if (currentVideoMode !== "augmented" || cameraId !== currentCameraId) return;
+  try {
+    const response = await fetch(`/api/detection/status?camera_id=${encodeURIComponent(cameraId)}`);
+    if (!response.ok) throw new Error("Detection status unavailable");
+    const status = await response.json();
+    if (cameraId !== currentCameraId || currentVideoMode !== "augmented") return;
+    detectionTerminalState = (status.state === "completed" || status.state === "failed") ? status.state : null;
+    if (status.state === "running" && (!augmentedWs || augmentedWs.readyState === WebSocket.CLOSED)) {
+      connectDetectionWs(cameraId);
+    }
+    if (status.state === "starting") {
+      const camera = allCameras.find(c => c.id === cameraId);
+      const replay = camera && (camera.is_replay || camera.current_status === "replay_not_live");
+      setDetectionNotice("Starting vehicle detection", replay
+        ? "Loading the detector. The first replay count requires a complete 60-second source window."
+        : "Loading the detector and connecting to the selected camera.");
+    } else if (status.state === "waiting_for_frame") {
+      setDetectionNotice("No detection frames received", "Check that the camera is online and the detector can load.");
+    } else if (status.state === "failed") {
+      setDetectionNotice("Vehicle detection stopped", status.detail || `The detector exited with code ${status.exit_code}.`);
+    } else if (status.state === "completed") {
+      setDetectionNotice("Recording analysis finished", "Only complete 60-second windows produce COUNT and FLOW. Upload a recording longer than 1 minute (at least 65 seconds recommended) to obtain a complete counting window. Switch to Raw video to play this recording again.");
+      clearInterval(detectionStatusTimer);
+      detectionStatusTimer = null;
+    } else if (status.state === "idle") {
+      setDetectionNotice("Starting vehicle detection", "Connecting to the selected live camera.");
+    }
+  } catch (error) {
+    setDetectionNotice("Detection status unavailable", "The dashboard could not reach the detection service.");
+  }
+}
+
+async function startDetection(cameraId) {
+  const camera = allCameras.find(c => c.id === cameraId);
+  const replay = camera && (camera.is_replay || camera.current_status === "replay_not_live");
+  setDetectionNotice("Starting vehicle detection", replay
+    ? "Loading the detector. The first replay count requires a complete 60-second source window."
+    : "Loading the detector and connecting to the selected camera.");
+  let started = false;
+  try {
+    const response = await fetch("/api/detection/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ camera_id: cameraId })
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "Could not start vehicle detection.");
+    started = true;
+    await updateDetectionStatus(cameraId);
+  } catch (error) {
+    setDetectionNotice("Vehicle detection could not start", error.message);
+  }
+  if (!started || cameraId !== currentCameraId || currentVideoMode !== "augmented") return;
+  if (detectionStatusTimer) clearInterval(detectionStatusTimer);
+  detectionStatusTimer = setInterval(() => updateDetectionStatus(cameraId), 2000);
+}
+
+function stopDetection() {
+  if (detectionStatusTimer) {
+    clearInterval(detectionStatusTimer);
+    detectionStatusTimer = null;
+  }
+  clearDetectionWs();
+  fetch("/api/detection/stop", { method: "POST", keepalive: true }).catch(() => { });
+}
+
 function setupVideoPlayer(cam) {
   const videoEl = document.getElementById("raw-video-player");
   const overlayCanvas = document.getElementById("detection-overlay-canvas");
@@ -357,15 +549,19 @@ function setupVideoPlayer(cam) {
     hlsInstance.destroy();
     hlsInstance = null;
   }
-  if (augmentedWs) {
-    augmentedWs.close();
-    augmentedWs = null;
+  clearDetectionWs();
+  detectionTerminalState = null;
+  overlayCanvas.getContext("2d").clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+  if (detectionStatusTimer) {
+    clearInterval(detectionStatusTimer);
+    detectionStatusTimer = null;
   }
 
   videoEl.pause();
   videoEl.removeAttribute("src");
   videoEl.load();
   if (!cam || !cam.stream_url) {
+    if (currentVideoMode === "augmented") stopDetection();
     document.getElementById("video-display-area").style.display = "none";
     return;
   }
@@ -384,34 +580,17 @@ function setupVideoPlayer(cam) {
       hlsInstance = new Hls({ enableWorker: true, lowLatencyMode: true });
       hlsInstance.loadSource(cam.stream_url);
       hlsInstance.attachMedia(videoEl);
-      hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => videoEl.play().catch(() => {}));
+      hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => videoEl.play().catch(() => { }));
     } else {
       videoEl.src = cam.stream_url;
-      videoEl.play().catch(() => {});
+      videoEl.play().catch(() => { });
     }
   } else {
     videoEl.pause();
     videoEl.style.display = "none";
     overlayCanvas.style.display = "block";
-
-    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${location.host}/api/cameras/${encodeURIComponent(cam.id)}/ws`;
-    augmentedWs = new WebSocket(wsUrl);
-    augmentedWs.binaryType = "blob";
-
-    const ctx = overlayCanvas.getContext("2d");
-    augmentedWs.onmessage = async (evt) => {
-      cvOfflineNotice.style.display = "none";
-      const blob = evt.data;
-      const bmp = await createImageBitmap(blob);
-      ctx.drawImage(bmp, 0, 0, overlayCanvas.width, overlayCanvas.height);
-    };
-
-    augmentedWs.onclose = () => {
-      if (currentVideoMode === "augmented") {
-        cvOfflineNotice.style.display = "flex";
-      }
-    };
+    startDetection(cam.id);
+    connectDetectionWs(cam.id);
   }
 }
 
@@ -436,9 +615,22 @@ document.addEventListener("DOMContentLoaded", () => {
   connectAlerts();
   document.getElementById("alert-form").addEventListener("submit", enableAlerts);
   document.getElementById("alert-disable").addEventListener("click", disableAlerts);
+  const alertThresholdInput = document.getElementById("alert-threshold");
+  if (alertThresholdInput) {
+    alertThresholdInput.addEventListener("blur", (e) => {
+      const submitBtn = document.getElementById("alert-enable");
+      if (e.relatedTarget === submitBtn) return;
+      const val = alertThresholdInput.value.trim();
+      const num = Number(val);
+      if (!val || !Number.isFinite(num) || num <= 0 || activeAlertThreshold !== null) {
+        alertThresholdInput.value = String(activeAlertThreshold ?? alertThresholdInput.defaultValue ?? 25);
+      }
+    });
+  }
 
   document.getElementById("btn-mode-raw").addEventListener("click", () => {
     currentVideoMode = "raw";
+    stopDetection();
     document.getElementById("btn-mode-raw").classList.add("active");
     document.getElementById("btn-mode-augmented").classList.remove("active");
     const cam = allCameras.find(c => c.id === currentCameraId);
@@ -446,6 +638,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.getElementById("btn-mode-augmented").addEventListener("click", () => {
+    if (currentVideoMode === "augmented") return;
     currentVideoMode = "augmented";
     document.getElementById("btn-mode-augmented").classList.add("active");
     document.getElementById("btn-mode-raw").classList.remove("active");
@@ -456,9 +649,15 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-fullscreen").addEventListener("click", () => {
     const container = document.getElementById("media-container");
     if (!document.fullscreenElement) {
-      container.requestFullscreen().catch(() => {});
+      container.requestFullscreen().catch(() => { });
     } else {
-      document.exitFullscreen().catch(() => {});
+      document.exitFullscreen().catch(() => { });
+    }
+  });
+
+  window.addEventListener("pagehide", () => {
+    if (currentVideoMode === "augmented") {
+      navigator.sendBeacon("/api/detection/stop", new Blob());
     }
   });
 
@@ -477,6 +676,29 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const uploadForm = document.getElementById("replay-upload-form");
   if (uploadForm) {
+    const replayFileInput = document.getElementById("upload-video-file");
+    const durationChecks = new WeakMap();
+    const checkDuration = (file) => {
+      if (!durationChecks.has(file)) durationChecks.set(file, readReplayDuration(file));
+      return durationChecks.get(file);
+    };
+    replayFileInput.addEventListener("change", async () => {
+      const file = replayFileInput.files[0];
+      const msgEl = document.getElementById("upload-msg");
+      if (!file) {
+        msgEl.textContent = "";
+        return;
+      }
+      msgEl.style.color = "#2563eb";
+      msgEl.textContent = "Checking clip duration...";
+      const duration = await checkDuration(file);
+      if (replayFileInput.files[0] !== file) return;
+      const tooShort = duration !== null && duration < 60;
+      msgEl.style.color = tooShort ? "#dc2626" : "#475569";
+      msgEl.textContent = tooShort ? shortReplayMessage(duration)
+        : (duration === null ? "Duration unavailable. You can upload this clip for analysis."
+          : `Clip duration: ${duration.toFixed(1)}s. Ready to upload.`);
+    });
     uploadForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const codeInput = document.getElementById("upload-cam-code");
@@ -488,16 +710,27 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
+      const selectedFile = fileInput.files[0];
+      const duration = await checkDuration(selectedFile);
+      if (fileInput.files[0] !== selectedFile) return;
+      if (duration !== null && duration < 60) {
+        msgEl.style.color = "#dc2626";
+        msgEl.textContent = shortReplayMessage(duration);
+        return;
+      }
       const camCode = codeInput.value.trim();
       const formData = new FormData();
       formData.append("camera_code", camCode);
-      const recordingTime = document.getElementById("upload-recording-time").value;
-      if (!recordingTime || !Number.isFinite(new Date(recordingTime).getTime())) {
-        msgEl.textContent = "Enter the clip’s recording time.";
-        return;
+      const recordingTimeInput = document.getElementById("upload-recording-time");
+      const recordingTime = recordingTimeInput ? recordingTimeInput.value : "";
+      if (recordingTime) {
+        if (!Number.isFinite(new Date(recordingTime).getTime())) {
+          msgEl.textContent = "Enter a valid recording time or leave it blank.";
+          return;
+        }
+        formData.append("recording_time", new Date(recordingTime).toISOString());
       }
-      formData.append("recording_time", new Date(recordingTime).toISOString());
-      formData.append("video_file", fileInput.files[0]);
+      formData.append("video_file", selectedFile);
 
       if (msgEl) {
         msgEl.style.color = "#2563eb";
@@ -517,14 +750,20 @@ document.addEventListener("DOMContentLoaded", () => {
           msgEl.innerText = data.message || "Backup clip configured.";
         }
 
-        const targetCam = allCameras.find(c => c.camera_code === camCode);
-        if (targetCam) {
-          targetCam.stream_url = data.stream_url;
-          targetCam.current_status = "replay_not_live";
-          selectCamera(targetCam.id, true);
-        } else {
-          await loadCameras();
+        let targetCam = allCameras.find(c => c.id === data.camera_id);
+        if (!targetCam) {
+          await loadCameras(false);
+          targetCam = allCameras.find(c => c.id === data.camera_id);
         }
+        if (!targetCam) throw new Error("The uploaded recording's camera could not be loaded.");
+        targetCam.stream_url = data.stream_url;
+        targetCam.current_status = "replay_not_live";
+        targetCam.is_replay = true;
+        targetCam.recording_time = data.recording_time;
+        currentVideoMode = "augmented";
+        document.getElementById("btn-mode-augmented").classList.add("active");
+        document.getElementById("btn-mode-raw").classList.remove("active");
+        await selectCamera(targetCam.id, true);
       } catch (err) {
         if (msgEl) {
           msgEl.style.color = "#dc2626";
@@ -539,9 +778,16 @@ document.addEventListener("DOMContentLoaded", () => {
     purgeBtn.addEventListener("click", async () => {
       if (!confirm("Reset all backup replays to live stream?")) return;
       try {
+        clearDetectionWs();
+        const videoEl = document.getElementById("raw-video-player");
+        if (videoEl) {
+          videoEl.pause();
+          videoEl.removeAttribute("src");
+          videoEl.load();
+        }
         const res = await fetch("/api/cameras/purge-replays", { method: "POST" });
         const json = await res.json();
-        alert(json.message || "Replays purged.");
+        if (!res.ok) throw new Error(json.detail || "Replay cleanup failed");
         location.reload();
       } catch (e) {
         alert("Failed to purge replays.");
@@ -561,6 +807,7 @@ function setActiveTab(btn, mode) {
 // Each page owns a fresh, server-issued connection token. Never persist it.
 let alertSocket = null;
 let alertSession = null;
+let activeAlertThreshold = null;
 let alertHeartbeat = null;
 let alertReconnect = null;
 let alertLeaving = false;
@@ -622,20 +869,39 @@ async function refreshAlerts() {
       alertRequest(`/api/alerts/rules?${query}`), alertRequest(`/api/alerts/events?${query}`)
     ]);
     if (camera !== currentCameraId || session !== alertSession) return;
+    activeAlertThreshold = rule ? rule.threshold_vpm : null;
     document.getElementById("alert-enable").disabled = false;
     document.getElementById("alert-disable").disabled = !rule;
     document.getElementById("alert-enable").textContent = rule ? "Update threshold" : "Enable alerts";
-    alertMessage(rule ? `Enabled at ${rule.threshold_vpm} veh/min · live observations only.` : "Alerts off for this location.");
+    alertMessage(rule ? `Enabled at ${rule.threshold_vpm} veh/min · live & replay.` : "Alerts off for this location.");
     const list = document.getElementById("alert-events");
     list.replaceChildren();
-    if (!events.length) {
+    const activeEvents = rule ? events.filter(e => e.rule_id === rule.id) : [];
+    if (!activeEvents.length) {
       const item = document.createElement("li");
-      item.textContent = "No alerts this session.";
+      item.className = "alert-empty";
+      item.textContent = rule ? "No alerts for current threshold yet." : "No alerts this session.";
       list.append(item);
     }
-    for (const event of events) {
+    for (const event of activeEvents) {
       const item = document.createElement("li");
-      item.textContent = `${event.flow_at_trigger} veh/min crossed ${event.threshold_vpm} · ${formatIso(event.trigger_time)}`;
+      item.className = "alert-event-item";
+
+      const head = document.createElement("div");
+      head.className = "alert-event-head";
+      const badge = document.createElement("span");
+      badge.className = "alert-badge";
+      badge.textContent = "ALERT";
+      const main = document.createElement("strong");
+      main.className = "alert-event-main";
+      main.textContent = `${Number(event.flow_at_trigger).toFixed(1)} veh/min ≥ ${event.threshold_vpm}`;
+      head.append(badge, main);
+
+      const timeEl = document.createElement("div");
+      timeEl.className = "alert-event-time";
+      timeEl.textContent = formatIso(event.trigger_time);
+
+      item.append(head, timeEl);
       list.append(item);
     }
   } catch (error) {
@@ -649,8 +915,10 @@ async function enableAlerts(event) {
   const threshold = Number(document.getElementById("alert-threshold").value);
   if (!Number.isFinite(threshold) || threshold <= 0) return;
   try {
-    await alertRequest("/api/alerts/rules", { method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({camera_id: currentCameraId, session_id: alertSession, threshold_vpm: threshold}) });
+    await alertRequest("/api/alerts/rules", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ camera_id: currentCameraId, session_id: alertSession, threshold_vpm: threshold })
+    });
     await refreshAlerts();
   } catch (error) { alertMessage(error.message); }
 }
@@ -658,7 +926,7 @@ async function enableAlerts(event) {
 async function disableAlerts() {
   if (!alertSession || !currentCameraId) return;
   try {
-    await alertRequest(`/api/alerts/rules?${alertQuery(currentCameraId, alertSession)}`, {method: "DELETE"});
+    await alertRequest(`/api/alerts/rules?${alertQuery(currentCameraId, alertSession)}`, { method: "DELETE" });
     await refreshAlerts();
   } catch (error) { alertMessage(error.message); }
 }

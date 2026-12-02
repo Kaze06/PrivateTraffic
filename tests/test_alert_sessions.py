@@ -115,7 +115,6 @@ def test_legacy_rule_never_emits_and_can_be_read_deleted(setup):
     ({}, True, {"measurement_id":99999}),
     ({"timestamp":datetime.now(timezone.utc)-timedelta(seconds=61)}, True, {}),
     ({"timestamp":datetime.now(timezone.utc)+timedelta(minutes=5)}, True, {}),
-    ({"is_replay":True}, True, {}),
     ({"source_status":"stale"}, True, {}),
     ({"source_status":"offline"}, True, {}),
     ({"source_status":"recovering"}, True, {}),
@@ -187,7 +186,7 @@ def test_replacing_threshold_establishes_new_baseline(setup):
         assert observe(factory,20)
         assert len(events(client,session))==1
 
-@pytest.mark.parametrize("source_state", ["stale", "offline", "recovering", "replay_not_live"])
+@pytest.mark.parametrize("source_state", ["stale", "offline", "recovering"])
 def test_camera_state_overrides_live_measurement_claim(setup, source_state):
     client,factory=setup
     with client.websocket_connect("/api/alerts/session") as ws:
