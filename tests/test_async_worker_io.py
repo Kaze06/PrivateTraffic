@@ -21,8 +21,9 @@ def test_slow_submission_does_not_block_frames_and_preserves_order(monkeypatch):
         processor.submit({'timestamp': datetime.now(timezone.utc).isoformat(), 'vehicle_count': 1}, False)
         assert entered.wait(1)
         processor.submit({'timestamp': datetime.now(timezone.utc).isoformat(), 'vehicle_count': 2}, False)
+        base = datetime.now(timezone.utc) - timedelta(seconds=3)
         for i in range(3):
-            processor.process(worker.SourceFrame(object(), datetime.now(timezone.utc), i, False))
+            processor.process(worker.SourceFrame(object(), base + timedelta(milliseconds=i + 1), i, False))
         assert len(frames) == 3
     finally:
         release.set()
