@@ -13,6 +13,7 @@ env/
 *.sqlite
 *.sqlite3
 traffic.db
+.coverage
 
 # Environment & local credentials
 .env
